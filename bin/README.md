@@ -58,3 +58,22 @@ remote branch protection.
 |---|---|
 | `new_run.sh` | close run N: archive all run-state to `archive/run-N/`, seed clean logs (see the correctness note in its header) |
 | `setup_sandbox.sh` | fresh-clone setup: install `aiv`, repair its hook shebang, chain `sod_hook` |
+
+## Paper receipts at closeout
+
+**Pin the verifier’s public key once. Check the receipt after the run closes.**
+The verifier keeps the private key. Use an existing trusted channel separate
+from the bundle to save the Ed25519 public key for review. Reject a replacement
+offered by the bundle itself. The same operator can do both jobs.
+
+A provisioned verifier signs observations automatically. No fill waits for
+a second person, manual approval, a reviewer’s key check or an online
+verification service. Existing ledger signature and safety checks still apply.
+
+[`paper_receipt.py`](rails/paper_receipt.py) has two offline modes. The `export`
+command checks signed snapshots. The output needs a separate signature
+from the verifier at closeout.
+The reviewer uses `verify` on the scrubbed bundle and its detached signature.
+If only review or the public-key handoff is unavailable, keep the logs and
+report **provisional — independently unverified**. Leave the operational
+verdict and guard intact. See the [Run 3 handoff](../docs/runbooks/RUN3_OPERATOR_HANDOFF.md).
