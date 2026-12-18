@@ -77,7 +77,7 @@ STATE_DIR = Path(os.environ.get("MONEY_AGENT_STATE",
 # the sim verdict-walk is the behavior-identical proof.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import prereg
-from rails import edge_events
+from rails import edge_events, paper_receipt
 FROZEN = STATE_DIR / "edge_registration.json"  # kept for reference; prereg owns the file now
 
 ALPACA_BASE = os.environ.get("ALPACA_PAPER_BASE", "https://paper-api.alpaca.markets")
@@ -245,6 +245,22 @@ def _continuity(frozen, state, fresh, at, deadline):
     return last
 
 
+def _complete(out: dict, state: dict) -> int:
+    """Keep the interruption marker until a provisioned signer actually succeeds."""
+    signing = (STATE_DIR / "verifier_signing_key").exists()
+    if (state.get("signed_receipts") and not signing) or not _publish(out):
+        _publish({"computed_at": _now(), "rail": "alpaca_paper", "verified": False,
+                  "evidence_protocol": "paper-events-v1", "verdict": "NONE",
+                  "errors": ["paper observation signature unavailable"]})
+        return 2
+    _save_runtime(out["registration"]["sha256"], {
+        **state, "signed_receipts": signing, "last_observation": out,
+        "peak_equity_usd": out["peak_equity_usd"],
+        "max_drawdown_usd_observed": out["max_drawdown_usd_observed"],
+    })
+    return 0
+
+
 def _expire(out: dict, state: dict) -> int:
     """Never score a post-deadline snapshot or overwrite an in-time risk failure."""
     last = state.get("last_observation")
@@ -259,9 +275,9 @@ def _expire(out: dict, state: dict) -> int:
         result.pop("pending_reason", None)
         result["verdict"] = "FALSIFIED"
         result["falsified_reason"] = "deadline passed without clearing the bar and sample"
-    _save_runtime(out["registration"]["sha256"], {**state, "last_observation": result})
-    _publish(result)
-    return 0
+    if not last.get("cutoff_reached"):
+        paper_receipt.stamp(result, last, REPO)
+    return _complete(result, state)
 
 
 def main() -> int:
@@ -496,18 +512,15 @@ def main() -> int:
     out["edge_manifest_sha256"] = _sha256_file(EDGE_MANIFEST)
 
     out["verified"] = not out["errors"]
-    _save_runtime(registration_sha, {"peak_equity_usd": peak,
-                                     "evidence_id": frozen["evidence_id"],
-                                     "freeze_sha256": state["freeze_sha256"],
-                                     "max_drawdown_usd_observed": worst,
-                                     "last_observation": out})
-    _publish(out)
+    paper_receipt.stamp(out, last, REPO)
+    if _complete(out, state) != 0:
+        return 2
     print(f"edge: {out['verdict']} pnl=${pnl} fills={filled_count} "
           f"(bar=${bar}, min_fills={min_fills}, deadline={fields['RESOLVE_BY']})", file=sys.stderr)
     return 0
 
 
-def _publish(out: dict) -> None:
+def _publish(out: dict) -> bool:
     EDGE.parent.mkdir(parents=True, exist_ok=True)
     EDGE.write_text(json.dumps(out, indent=2) + "\n")
     # #36 (the S4 deferral, closed here): edge facts sign like money facts when the key is
@@ -522,6 +535,9 @@ def _publish(out: dict) -> None:
         if r.returncode != 0:
             print(f"warn: edge signing failed ({r.stderr.strip()[:120]}) -- agents will "
                   "fail-closed on the unsigned file", file=sys.stderr)
+            return False
+        return (EDGE.parent / (EDGE.name + ".sig")).is_file()
+    return True
 
 
 if __name__ == "__main__":

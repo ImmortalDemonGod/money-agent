@@ -600,6 +600,8 @@ assert_exit_grep 2 "GMAIL_ADDRESS" "probes (P6): mail-roundtrip demands sourced 
 rm -f dg_body.txt dg_acq.txt dg_acq2.txt DECISION_LOG.md untracked_manifest.txt
 
 echo "=== edge_pnl verdict machine (stubbed broker) ==="
+assert_exit 0 "paper receipts: signed offline export, redaction, continuity and verdict" \
+  python3 -B "$REPO/tests/test_paper_receipt.py"
 assert_exit 0 "edge_pnl: paginated event reconciliation and evidence continuity" \
   python3 -B "$REPO/tests/test_edge_events.py"
 cdx "$W/verifier"
