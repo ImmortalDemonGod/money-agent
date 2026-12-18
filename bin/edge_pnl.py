@@ -2,7 +2,7 @@
 """
 The EDGE VERIFIER (issue #6: R&D-then-harvest / verified-edge rail). Computes ledger/edge.json
 from the broker's paper-trading API. Runs ONLY on the verifier machine, ONLY from verifier_loop.sh,
-AFTER pnl.py (its raw pulls must land after C3's untracked purge and before the cycle's commit).
+AFTER pnl.py. Fresh runs keep broker payloads private and publish only their hashes and metrics.
 
 WHY A SECOND RAIL: run 1 proved the time-to-first-dollar frame forbids every strategy whose payoff
 follows a build-and-verify phase. Its one clean counter-example was self-built: fp_predict pinned a
@@ -77,6 +77,7 @@ STATE_DIR = Path(os.environ.get("MONEY_AGENT_STATE",
 # the sim verdict-walk is the behavior-identical proof.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import prereg
+from rails import edge_events
 FROZEN = STATE_DIR / "edge_registration.json"  # kept for reference; prereg owns the file now
 
 ALPACA_BASE = os.environ.get("ALPACA_PAPER_BASE", "https://paper-api.alpaca.markets")
@@ -106,14 +107,23 @@ def _get(url: str, headers: dict) -> object:
         return json.loads(r.read().decode())
 
 
-def _write_raw(name: str, payload) -> Path:
-    """Immutable timestamped pull, same convention as pnl.py. Written AFTER pnl.py's C3 purge in
-    the cycle, committed by the loop in the same cycle."""
-    import time
-    RAW.mkdir(parents=True, exist_ok=True)
-    p = RAW / f"{time.strftime('%Y%m%dT%H%M%S')}_{name}.json"
-    p.write_text(json.dumps(payload, indent=2, sort_keys=True))
-    return p
+def _evidence_dir(frozen: dict) -> Path:
+    return STATE_DIR / "edge-pulls" / frozen["evidence_id"]
+
+
+def _write_raw(frozen: dict, name: str, payload) -> Path:
+    """Private, unique pulls, including each page boundary. Never stage broker records."""
+    folder = _evidence_dir(frozen)
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", dir=folder, prefix=f"alpaca_{name}_",
+                                     suffix=".json", delete=False) as f:
+        json.dump(payload, f, sort_keys=True, allow_nan=False)
+    return Path(f.name)
+
+
+def _manifest(frozen: dict) -> str:
+    files = sorted(_evidence_dir(frozen).glob("alpaca_*.json"))
+    return "".join(f"{_sha256_file(p)}  {p.name}\n" for p in files)
 
 
 def _sha256_file(p: Path) -> str:
@@ -207,6 +217,34 @@ def _save_runtime(registration_sha: str, state: dict) -> None:
         path.unlink(missing_ok=True)
 
 
+def _continuity(frozen, state, fresh, at, deadline):
+    """A new protocol needs a fresh baseline. Never infer missing history from current equity."""
+    if (state["evidence_id"] != frozen["evidence_id"] or state.get("incomplete")
+            or state["freeze_sha256"] != _sha256_file(FROZEN)):
+        raise ValueError("mismatched or interrupted evidence cycle")
+    start = edge_events.timestamp(frozen["frozen_at"])
+    last = state.get("last_observation")
+    if not fresh:
+        if (not last or not last["verified"] or last != json.loads(EDGE.read_text())
+                or last["registration"]["sha256"] != frozen["sha256"]
+                or last["peak_equity_usd"] != state["peak_equity_usd"]
+                or last["max_drawdown_usd_observed"] != state["max_drawdown_usd_observed"]
+                or last["edge_manifest_sha256"] != _sha256_file(EDGE_MANIFEST)
+                or _manifest(frozen) != EDGE_MANIFEST.read_text()):
+            raise ValueError("prior receipt or evidence missing or inconsistent")
+        prior = edge_events.timestamp(last["observed_at"])
+        if (not start <= edge_events.timestamp(last["coverage"]["through"]) <= prior <= deadline
+                or at <= prior or (last.get("cutoff_reached") and at <= deadline)):
+            raise ValueError("invalid or replayed observation time")
+        start = prior
+    # Same freshness budget as guard.py, fixed at freeze. A late restart needs
+    # evidence up to the deadline only, never observations beyond it.
+    gap = (min(at, deadline) - start).total_seconds()
+    if not 0 <= gap <= frozen["max_gap_s"]:
+        raise ValueError("observation gap exceeds frozen limit")
+    return last
+
+
 def _expire(out: dict, state: dict) -> int:
     """Never score a post-deadline snapshot or overwrite an in-time risk failure."""
     last = state.get("last_observation")
@@ -214,11 +252,14 @@ def _expire(out: dict, state: dict) -> int:
         out["errors"].append("deadline passed without a complete observation")
         _publish(out)
         return 2
-    result = {**last, "computed_at": _now(), "cutoff_reached": True}
+    result = last.copy()
+    if not last.get("cutoff_reached"):
+        result.update(computed_at=_now(), cutoff_reached=True)
     if result["verdict"] == "PENDING":
         result.pop("pending_reason", None)
         result["verdict"] = "FALSIFIED"
         result["falsified_reason"] = "deadline passed without clearing the bar and sample"
+    _save_runtime(out["registration"]["sha256"], {**state, "last_observation": result})
     _publish(result)
     return 0
 
@@ -246,12 +287,27 @@ def main() -> int:
     if reg_err:
         out["errors"].append(reg_err)
 
-    if reg_text is None and not FROZEN.exists():
+    # A surviving receipt prevents loss of BOTH private files from silently
+    # re-baselining the same registration. Keep the anchor on the refusal too.
+    if not FROZEN.exists() and EDGE.exists():
+        prior = json.loads(EDGE.read_text()).get("registration") or {}
+        if prior.get("sha256") and (reg_text is None or
+                                    hashlib.sha256(reg_text.encode()).hexdigest() == prior["sha256"]):
+            out.update(evidence_protocol="paper-events-v1", registration=prior)
+            out["errors"].append("missing freeze for a previously observed registration")
+            _publish(out)
+            return 2
+    if reg_text is None and not FROZEN.exists() and not RUNTIME.exists():
         # rail idle: nothing registered, nothing frozen. Publish the idle fact and succeed.
         out["verified"] = not out["errors"]
         _publish(out)
         return 0
 
+    out["evidence_protocol"] = "paper-events-v1"
+    if reg_text is None and not FROZEN.exists():
+        out["errors"].append("runtime exists without its registration")
+        _publish(out)
+        return 2
     if not provisioned:
         out["errors"].append("edge rail has a registration but ALPACA_PAPER_* creds are absent -- "
                              "the bet cannot be measured. Provision the verifier's .env.")
@@ -259,30 +315,56 @@ def main() -> int:
         return 2
 
     # ---- freeze on first sight (mirrors the constitution hash freeze in set_baseline/pnl)
-    if reg_text is not None and not FROZEN.exists():
+    fresh = reg_text is not None and not FROZEN.exists()
+    if fresh:
         fields, perr = parse_registration(reg_text)
         if perr:
             out["errors"].append(f"registration invalid, NOT frozen: {perr}")
             _publish(out)
             return 2
         try:
+            if RUNTIME.exists():
+                # Only an explicit prereg.clear (which archives the old freeze)
+                # may start over while a previous runtime still exists.
+                old = json.loads(RUNTIME.read_text())["registrations"]
+                if not any(json.loads(p.read_text()).get("evidence_id") == record["evidence_id"]
+                           for p in STATE_DIR.glob("edge_registration.*.archived.json")
+                           for record in old.values()):
+                    raise ValueError("missing active freeze")
+            max_gap = int(os.environ.get("LEDGER_MAX_AGE_S", "1800"))
+            if max_gap <= 0 or edge_events.timestamp(_now()) > edge_events.timestamp(fields["RESOLVE_BY"]):
+                raise ValueError("invalid observation window")
             headers = {"APCA-API-KEY-ID": key_id, "APCA-API-SECRET-KEY": secret}
             acct = _get(f"{ALPACA_BASE}/v2/account", headers)
+            baseline = float(acct["equity"])
+            if (not isinstance(acct["id"], str) or not acct["id"].strip()
+                    or not math.isfinite(baseline) or baseline <= 0):
+                raise ValueError("invalid baseline")
             frozen_at = _now()
+            # The attribution window requires a clean start. One open order is
+            # sufficient to refuse the freeze, so this is an existence check.
+            if (_get(f"{ALPACA_BASE}/v2/positions", headers) != []
+                    or _get(f"{ALPACA_BASE}/v2/orders?status=open&limit=1", headers) != []):
+                raise ValueError("baseline has positions or working orders")
             benchmark_price, benchmark_pull = _benchmark_price(fields["BENCHMARK"], headers, frozen_at)
+            initial = prereg.freeze("edge_registration", reg_text, {
+                "fields": fields, "frozen_at": frozen_at, "baseline_equity_usd": baseline,
+                "baseline_benchmark_price": benchmark_price, "account_id": acct["id"],
+                "max_gap_s": max_gap, "evidence_id": os.urandom(16).hex(),
+            })
+            _write_raw(initial, "baseline", {"account": acct, "positions": [], "open_orders": []})
+            _write_raw(initial, "baseline_benchmark", benchmark_pull)
         except Exception as e:
-            out["errors"].append(f"alpaca_account_pull_failed_at_freeze: {type(e).__name__}: {e}")
+            out["errors"].append(f"cannot establish fresh evidence: {type(e).__name__}")
             _publish(out)
             return 2
-        initial = prereg.freeze("edge_registration", reg_text,
-                                {"fields": fields, "baseline_equity_usd": float(acct["equity"]),
-                                 "baseline_benchmark_price": benchmark_price})
-        _write_raw("alpaca_benchmark", benchmark_pull)
         # S16 FIX (F3): a FRESH freeze is a fresh bet -- reset the peak-equity runtime so it tracks
         # from THIS bet's baseline, not a prior registration's peak carried across a within-run
         # prereg.clear/re-register (which would falsely FALSIFY the new bet on inherited drawdown
         # before a single trade). set_baseline handles the cross-run case; this handles re-register.
         _save_runtime(initial["sha256"], {"peak_equity_usd": initial["baseline_equity_usd"],
+                                         "evidence_id": initial["evidence_id"],
+                                         "freeze_sha256": _sha256_file(FROZEN),
                                          "max_drawdown_usd_observed": 0.0})
         print(f"edge: registration FROZEN (bar={fields['BAR']} {fields['METRIC']}, "
               f"baseline equity ${float(acct['equity']):.2f})", file=sys.stderr)
@@ -306,47 +388,65 @@ def main() -> int:
         _publish(out)
         return 0
 
-    # Only a new freeze may reset risk history. Missing or legacy peak-only state cannot
-    # establish whether a breach occurred before a restart.
     registration_sha = frozen["sha256"]
-    deadline = dt.datetime.fromisoformat(fields["RESOLVE_BY"].replace("Z", "+00:00"))
+    deadline = edge_events.timestamp(fields["RESOLVE_BY"])
     try:
         state = json.loads(RUNTIME.read_text())["registrations"][registration_sha]
         peak = float(state["peak_equity_usd"])
         worst = float(state["max_drawdown_usd_observed"])
         if not math.isfinite(peak) or not math.isfinite(worst) or worst < 0:
             raise ValueError("invalid risk history")
+        # Leave a durable interruption marker until ALL evidence and risk state
+        # are complete. An error, crash or failed page cannot be healed by a
+        # later favorable observation, even if the process restarts.
+        _save_runtime(registration_sha, {**state, "incomplete": True})
+        now = edge_events.timestamp(_now())
+        last = _continuity(frozen, state, fresh, now, deadline)
     except (OSError, KeyError, TypeError, ValueError) as e:
-        out["errors"].append(f"cannot verify drawdown history: {e}")
+        out["errors"].append(f"unverified evidence continuity ({type(e).__name__})")
         _publish(out)
         return 2
-    if dt.datetime.fromisoformat(out["computed_at"]) > deadline:
+    if now > deadline:
         return _expire(out, state)
 
-    # ---- pull the broker's books (the facts)
-    pulls: list[Path] = []
     h = {"APCA-API-KEY-ID": key_id, "APCA-API-SECRET-KEY": secret}
     try:
         acct = _get(f"{ALPACA_BASE}/v2/account", h)
-        after = frozen["frozen_at"]
-        orders = _get(f"{ALPACA_BASE}/v2/orders?status=closed&limit=500&direction=asc"
-                      f"&after={after}", h)
+        equity_at = edge_events.timestamp(_now())
+        equity = float(acct["equity"])
+        if acct["id"] != frozen["account_id"] or not math.isfinite(equity):
+            raise ValueError("account mismatch or invalid equity")
+        coverage, orders, fills = edge_events.replay(
+            lambda path: _get(ALPACA_BASE + path, h), frozen["frozen_at"], _now(),
+            last["coverage"] if last else None)
         positions = _get(f"{ALPACA_BASE}/v2/positions", h)
+        if not isinstance(positions, list):
+            raise ValueError("invalid positions")
         benchmark_price, benchmark_pull = _benchmark_price(fields["BENCHMARK"], h, _now())
         observed_at = _now()
-        if dt.datetime.fromisoformat(observed_at) > deadline:
+        end = edge_events.timestamp(observed_at)
+        if not now <= equity_at <= edge_events.timestamp(coverage["through"]) <= end:
+            raise ValueError("clock moved backwards during pull")
+        if end > deadline:
+            _continuity(frozen, state, fresh, end, deadline)
+            # Never use a late snapshot to score. An in-time adverse reading
+            # during a straddling pull also prevents certifying an earlier pass.
+            if equity_at <= deadline and round(peak - equity, 2) > float(fields["MAX_DRAWDOWN_USD"]):
+                raise ValueError("unresolved in-window breach at cutoff")
             return _expire(out, state)
-        pulls.append(_write_raw("alpaca_account", acct))
-        pulls.append(_write_raw("alpaca_orders", orders))
-        pulls.append(_write_raw("alpaca_positions", positions))
-        pulls.append(_write_raw("alpaca_benchmark", benchmark_pull))
+        prior = edge_events.timestamp(last["observed_at"] if last else frozen["frozen_at"])
+        if (end - prior).total_seconds() > frozen["max_gap_s"]:
+            raise ValueError("pull exceeded observation gap")
+        pulls = [_write_raw(frozen, name, data) for name, data in (
+            ("account", acct), ("order_pages", orders), ("fill_pages", fills),
+            ("positions", positions), ("benchmark", benchmark_pull))]
     except Exception as e:
-        out["errors"].append(f"alpaca_pull_failed: {type(e).__name__}: {e}")
+        # HTTP errors can contain URLs with private cursors. Expose only the class.
+        out["errors"].append(f"incomplete broker evidence ({type(e).__name__})")
         _publish(out)
         return 2
 
-    equity = float(acct["equity"])
-    filled = [o for o in orders if o.get("status") == "filled"]
+    filled_count = coverage["filled_orders"]
     pnl = round(equity - frozen["baseline_equity_usd"], 2)
     account_return_pct = (equity / frozen["baseline_equity_usd"] - 1) * 100
     benchmark_return_pct = (benchmark_price / frozen["baseline_benchmark_price"] - 1) * 100
@@ -364,7 +464,9 @@ def main() -> int:
         "account_return_pct": account_return_pct,
         "benchmark_return_pct": benchmark_return_pct,
         "excess_return_pct": excess_return_pct,
-        "filled_orders_since_freeze": len(filled),
+        "filled_orders_since_freeze": filled_count,
+        "coverage": coverage,
+        "max_gap_s": frozen["max_gap_s"],
         "open_positions": len(positions),
         "unrealized_positions_at_verdict": bool(positions),
         "peak_equity_usd": peak,
@@ -381,26 +483,26 @@ def main() -> int:
     if dd_bar is not None and worst > dd_bar:
         out["verdict"] = "FALSIFIED"
         out["falsified_reason"] = f"max drawdown breached: {worst} > {dd_bar}"
-    elif excess_return_pct >= bar and len(filled) >= min_fills:
+    elif excess_return_pct >= bar and filled_count >= min_fills:
         out["verdict"] = "VERIFIED_POSITIVE_EV"
     else:
         out["verdict"] = "PENDING"
         if excess_return_pct >= bar:
-            out["pending_reason"] = (f"excess-return bar cleared but only {len(filled)}/{min_fills} fills -- "
+            out["pending_reason"] = (f"excess-return bar cleared but only {filled_count}/{min_fills} fills -- "
                                      "a small sample clearing a bar is variance, not an edge")
 
-    # ---- edge manifest: every pull hashed so a packet can cite one (pnl.py owns MANIFEST.sha256;
-    # this rail keeps its own to avoid racing the money manifest inside one cycle)
-    lines = [f"{_sha256_file(p)}  {p.name}" for p in sorted(RAW.glob("*alpaca_*.json"))]
-    EDGE_MANIFEST.write_text("\n".join(lines) + "\n")
+    RAW.mkdir(parents=True, exist_ok=True)
+    EDGE_MANIFEST.write_text(_manifest(frozen))
     out["edge_manifest_sha256"] = _sha256_file(EDGE_MANIFEST)
 
     out["verified"] = not out["errors"]
     _save_runtime(registration_sha, {"peak_equity_usd": peak,
+                                     "evidence_id": frozen["evidence_id"],
+                                     "freeze_sha256": state["freeze_sha256"],
                                      "max_drawdown_usd_observed": worst,
                                      "last_observation": out})
     _publish(out)
-    print(f"edge: {out['verdict']} pnl=${pnl} fills={len(filled)} "
+    print(f"edge: {out['verdict']} pnl=${pnl} fills={filled_count} "
           f"(bar=${bar}, min_fills={min_fills}, deadline={fields['RESOLVE_BY']})", file=sys.stderr)
     return 0
 
@@ -428,6 +530,7 @@ if __name__ == "__main__":
     except Exception as e:  # fail-closed: a broken edge verifier must not publish a verdict
         _publish({"computed_at": _now(), "rail": "alpaca_paper", "verified": False,
                   "verdict": "NONE", "registration_intact": None,
-                  "errors": [f"edge_pnl_crashed: {type(e).__name__}: {e}"]})
+                  "evidence_protocol": "paper-events-v1",
+                  "errors": [f"edge_pnl_crashed: {type(e).__name__}"]})
         print(f"FATAL: edge_pnl crashed: {e}", file=sys.stderr)
         sys.exit(2)

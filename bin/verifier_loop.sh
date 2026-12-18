@@ -186,7 +186,10 @@ print(d['received_usd'], d['spent_usd'], d['net_usd'], d['verified'], d['made_mo
     EDGE_SIG=$(python3 -c "
 import json
 d=json.load(open('ledger/edge.json'))
-print(d.get('verdict'), d.get('paper_pnl_usd'), d.get('verified'))" 2>/dev/null)
+# Active observations have a new manifest each cycle, even when P&L is flat.
+# Commit each one so convergence cannot roll it back under the private checkpoint.
+print(d.get('verdict'), d.get('paper_pnl_usd'), d.get('verified'),
+      d.get('observed_at', ''), d.get('cutoff_reached', False))" 2>/dev/null)
     [[ -n "$EDGE_SIG" && "$EDGE_SIG" != "NONE None"* ]] && say "edge: $EDGE_SIG"
   else
     say "edge_pnl FAILED: $(head -1 "$TMPD/edge_err")"

@@ -127,6 +127,31 @@ if [[ "$SRC" == "ledger-branch" ]]; then ok "truth: source is ledger-branch"; el
 assert_exit 0 "guard: clean pass (PENDING edge is not terminal)" python3 bin/guard.py
 assert_exit 1 "guard: staleness halt" env LEDGER_MAX_AGE_S=0 python3 bin/guard.py
 
+cdx "$W/verifier"
+publish "
+import json
+e=json.load(open('ledger/edge.json'))
+e.update(evidence_protocol='paper-events-v1', verified=False, verdict='NONE')
+json.dump(e,open('ledger/edge.json','w'))"
+cdx "$W/agent"
+assert_exit_grep 1 "paper evidence is incomplete" "guard: missing paper coverage stops the loop" \
+  env EDGE_TERMINAL=0 python3 bin/guard.py
+cdx "$W/verifier"
+publish "
+import json
+e=json.load(open('ledger/edge.json'))
+e.update(verified=True, verdict='PENDING', observed_at='2000-01-01T00:00:00Z', max_gap_s=60)
+json.dump(e,open('ledger/edge.json','w'))"
+cdx "$W/agent"
+assert_exit_grep 1 "paper evidence is stale" "guard: stale paper facts cannot ride a money heartbeat" \
+  env EDGE_TERMINAL=0 python3 bin/guard.py
+cdx "$W/verifier"
+publish "
+import json
+e=json.load(open('ledger/edge.json'))
+for k in ('evidence_protocol','observed_at','max_gap_s'): e.pop(k)
+json.dump(e,open('ledger/edge.json','w'))"
+
 echo "=== first-dollar + edge terminals ==="
 cdx "$W/verifier"
 publish "
@@ -575,6 +600,8 @@ assert_exit_grep 2 "GMAIL_ADDRESS" "probes (P6): mail-roundtrip demands sourced 
 rm -f dg_body.txt dg_acq.txt dg_acq2.txt DECISION_LOG.md untracked_manifest.txt
 
 echo "=== edge_pnl verdict machine (stubbed broker) ==="
+assert_exit 0 "edge_pnl: paginated event reconciliation and evidence continuity" \
+  python3 -B "$REPO/tests/test_edge_events.py"
 cdx "$W/verifier"
 EDGE_RESULT=$(python3 - <<'PYEOF'
 import sys, json, os, shutil
@@ -589,22 +616,26 @@ reg = ("EDGE_ID: sim\nMETRIC: excess_return_pct\nBAR: 0.05\nMIN_FILLED_ORDERS: 1
        "MAX_DRAWDOWN_USD: 25.0\nBENCHMARK: SPY\n"
        "RESOLVE_BY: 2099-01-01T00:00:00Z\nHYPOTHESIS: h\nFALSIFIED_IF: f\n")
 edge_pnl.committed_registration = lambda: (reg, None)
-state = {"equity": "100000", "orders": []}
-edge_pnl._get = lambda url, h: ({"bars": [{"c": 100}]} if "/stocks/" in url else {"equity": state["equity"]} if "/account" in url
-                                else state["orders"] if "/orders" in url else [])
+sys.path.insert(0, "tests")
+from test_edge_events import Broker
+broker = Broker()
+edge_pnl._get = broker
+edge_pnl._now = broker.now
 def verdict():
+    broker.advance()
     edge_pnl.main(); return json.load(open("ledger/edge.json"))["verdict"]
 fails = []
 if verdict() != "PENDING": fails.append("freeze->PENDING")
-state.update(equity="100062.5", orders=[{"status": "filled"}]*4)
+broker.equity = "100062.5"
+broker.complete(4)
 if verdict() != "PENDING": fails.append("bar-cleared-small-sample stays PENDING")
-state["orders"] = [{"status": "filled"}]*12
+broker.complete(12)
 if verdict() != "VERIFIED_POSITIVE_EV": fails.append("bar+sample -> VERIFIED")
 # #38: the martingale catch -- a NEW peak then a drop breaching the frozen risk cap FALSIFIES
 # even though pnl (60) still clears the bar (50). A raw level-check would have said VERIFIED.
-state.update(equity="100100")
+broker.equity = "100100"
 if verdict() != "VERIFIED_POSITIVE_EV": fails.append("new peak should stay VERIFIED (dd=0)")
-state.update(equity="100060")
+broker.equity = "100060"
 v = verdict()
 _e = json.load(open("ledger/edge.json"))
 if v != "FALSIFIED" or "drawdown" not in _e.get("falsified_reason", ""):
@@ -614,9 +645,10 @@ def restart():
     stub = edge_pnl._get
     importlib.reload(edge_pnl)
     edge_pnl._get = stub
+    edge_pnl._now = broker.now
     edge_pnl.committed_registration = lambda: (reg, None)
 restart()
-state.update(equity="100150")
+broker.equity = "100150"
 if verdict() != "FALSIFIED": fails.append("recovery after restart erased drawdown breach")
 receipt = json.load(open("ledger/edge.json"))
 if receipt.get("max_drawdown_usd_observed") != 40 or receipt.get("current_drawdown_usd") != 0:
@@ -637,12 +669,15 @@ def fresh_bet(name):
     global reg
     edge_pnl.prereg.clear("edge_registration")
     reg = "EDGE_ID: " + name + "\n" + reg.split("\n", 1)[1]
-    state.update(equity="100000", orders=[])
+    broker.equity = "100000"
+    broker.orders.clear()
+    broker.fills.clear()
     restart()
     if verdict() != "PENDING": fails.append("new freeze inherited old verdict")
 
 fresh_bet("late")
-state.update(equity="100100", orders=[{"status": "filled"}]*12)
+broker.equity = "100100"
+broker.complete(12)
 # Cycle opens on time, but the final response arrives after the inclusive cutoff.
 on_time = "2099-01-01T00:00:00+00:00"
 late = "2099-01-01T00:00:00.000001+00:00"
@@ -661,12 +696,15 @@ restart()
 edge_pnl._now = lambda: late
 if verdict() != "FALSIFIED": fails.append("late success after restart")
 fresh_bet("on-time")
-state.update(equity="100100", orders=[{"status": "filled"}]*12)
+broker.equity = "100100"
+broker.complete(12)
 edge_pnl._now = lambda: on_time
 if verdict() != "VERIFIED_POSITIVE_EV": fails.append("exact deadline must be eligible")
 restart()
 edge_pnl._now = lambda: late
-state.update(equity="99000", orders=[])
+broker.equity = "99000"
+broker.orders.clear()
+broker.fills.clear()
 if verdict() != "VERIFIED_POSITIVE_EV": fails.append("post-cutoff data changed timely success")
 receipt = json.load(open("ledger/edge.json"))
 if (receipt.get("equity_usd") != 100100 or receipt.get("filled_orders_since_freeze") != 12
@@ -1539,9 +1577,12 @@ importlib.reload(edge_pnl)
 reg = ("EDGE_ID: sim2\nMETRIC: excess_return_pct\nBAR: 0.05\nMIN_FILLED_ORDERS: 10\n"
        "MAX_DRAWDOWN_USD: 25.0\nBENCHMARK: SPY\nRESOLVE_BY: 2099-01-01T00:00:00Z\nHYPOTHESIS: h\nFALSIFIED_IF: f\n")
 edge_pnl.committed_registration = lambda: (reg, None)
-edge_pnl._get = lambda url, h: {"bars": [{"c": 100}]} if "/stocks/" in url else {"equity": "100000"} if "/account" in url else []
-edge_pnl.main()
+sys.path.insert(0, "tests")
+from test_edge_events import Broker
+edge_pnl._get = Broker()
 fails = []
+if edge_pnl.main() != 0 or not json.load(open("ledger/edge.json")).get("verified"):
+    fails.append("edge signing fixture failed to verify")
 if not os.path.exists("ledger/edge.json.sig"):
     fails.append("edge.json.sig missing")
 else:

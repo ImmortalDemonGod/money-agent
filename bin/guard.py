@@ -29,6 +29,24 @@ def fail(msg: str) -> int:
     return 1
 
 
+def _paper_evidence_error(edge: dict, max_age: int) -> str | None:
+    """A fresh money heartbeat cannot cover missing or stale paper observations."""
+    import datetime as dt
+    if edge.get("evidence_protocol") != "paper-events-v1":
+        return None
+    if not edge.get("verified"):
+        return "paper evidence is incomplete. Stop for reconciliation."
+    if not edge.get("cutoff_reached"):
+        try:
+            observed = dt.datetime.fromisoformat(edge["observed_at"].replace("Z", "+00:00"))
+            age = (dt.datetime.now(dt.timezone.utc) - observed).total_seconds()
+            if not 0 <= age <= min(max_age, edge["max_gap_s"]):
+                return "paper evidence is stale or future dated"
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return "paper evidence has no valid observation window"
+    return None
+
+
 def _mode_mismatch() -> str | None:
     """Refuse a run that can spend real money but can only receive fake money.
 
@@ -327,6 +345,8 @@ def main() -> int:
             return fail("EDGE_REGISTRATION.md no longer matches the verifier-frozen bar "
                         "(verdict VOID). Moving a pre-registered bar after the freeze voids the "
                         "edge rail -- the fp_predict discipline, enforced.")
+        elif reason := _paper_evidence_error(e, MAX_AGE_S):
+            return fail(reason)
         elif not e.get("verified"):
             print(f"warn: edge rail unverified ({e.get('errors')}) -- its verdict may not be "
                   "cited until the pull is fixed.", file=sys.stderr)
