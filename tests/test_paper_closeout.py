@@ -5,6 +5,7 @@ import multiprocessing
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -14,30 +15,41 @@ from unittest.mock import patch
 from test_edge_events import Broker, edge
 from test_paper_receipt import REG, keypair, receipt
 from rails import paper_archive as archive
+from rails.paper_simulator import PaperSimulator
+
+SIM_REG = (REG + "PAPER_MODEL: offline-v1\nPAPER_FEE_USD_PER_FILL: 1.00\n"
+           "PAPER_SLIPPAGE_BPS: 20\nPAPER_BORROW_BPS_PER_YEAR: 0\n")
 
 
-def _simulate_fill(broker, snapshot):
-    """Proposed paper adapter only. guard.py reports FALSIFIED without stopping execution."""
-    if not snapshot["verified"] or snapshot["verdict"] != "PENDING" or snapshot.get("cutoff_reached"):
-        return False
-    broker.complete(len(broker.orders) + 1)
-    # One fixture unit, reference 1000, adverse execution of 20 basis points.
-    broker.fills[-1]["price"] = "1002"
-    return True
+def _feed(broker, view):
+    broker.equity, broker.positions = view["equity"], view["positions"]
+    broker.orders, broker.fills = view["orders"], view["fills"]
 
 
 def _resume_verifier(state, ledger, broker):
-    """Resume from disk in a fresh process with the same synthetic feed and paths."""
+    """Restart both components from disk with only synthetic prices and time."""
     edge.prereg.STATE_DIR = edge.STATE_DIR = state
     edge.FROZEN, edge.RUNTIME = state / "edge_registration.json", state / "edge_runtime.json"
     edge.EDGE, edge.RAW = ledger / "edge.json", ledger / "raw"
     edge.EDGE_MANIFEST = edge.RAW / "EDGE_MANIFEST.sha256"
     edge._get, edge._now = broker, broker.now
-    edge.committed_registration = lambda: (REG, None)
-    raise SystemExit(edge.main())
+    edge.committed_registration = lambda: (SIM_REG, None)
+    sim = PaperSimulator(state, edge.EDGE, SIM_REG)
+    _feed(broker, sim.record("mark", broker.now(), reference="1100"))
+    if edge.main() != 0:
+        raise AssertionError("offline restart failed")
+    sim.sync()
+    broker.advance()
+    try:
+        sim.record("fill", broker.now(), reference="1100", side="buy", quantity=1)
+    except PermissionError:
+        return
+    raise AssertionError("recovered simulation allowed another fill")
 
 
-class Closeout(unittest.TestCase):
+class SignedFixture(unittest.TestCase):
+    registration = REG
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -58,7 +70,7 @@ class Closeout(unittest.TestCase):
             patch.multiple(edge, STATE_DIR=self.state, FROZEN=self.state / "edge_registration.json",
                            RUNTIME=self.state / "edge_runtime.json", EDGE=self.ledger / "edge.json",
                            RAW=self.ledger / "raw", EDGE_MANIFEST=self.ledger / "raw" / "EDGE_MANIFEST.sha256",
-                           _get=self.b, _now=self.b.now, committed_registration=lambda: (REG, None)),
+                           _get=self.b, _now=self.b.now, committed_registration=lambda: (self.registration, None)),
         ):
             mock.start()
             self.addCleanup(mock.stop)
@@ -99,28 +111,40 @@ class Closeout(unittest.TestCase):
         (self.trust / "pins.json").write_bytes(receipt.canonical(self.pinned))
         os.environ.update(PAPER_REVIEW_TRUST_DIR=str(self.trust), PAPER_REVIEW_BUNDLE=str(self.bundle))
 
+    def simulator(self, create=False):
+        open_book = PaperSimulator.create if create else PaperSimulator
+        return open_book(self.state, edge.EDGE, self.registration)
+
+
+class Closeout(SignedFixture):
+    registration = SIM_REG
+
     def test_paper_acceptance_costs_cancel_restart_and_stop(self):
+        sim = self.simulator(create=True)
         b = self.b
-        self.assertTrue(_simulate_fill(b, self.first))
-        b.orders.append(dict(b.orders[0], id="fixture-cancel", submitted_at=b.now(),
-                             status="canceled", filled_qty="0"))
+        b.advance()
+        canceled = sim.record("cancel", b.now(), side="buy", quantity=1)
+        self.assertEqual(canceled["orders"][0]["status"], "canceled")
+        self.assertEqual((canceled["fees"], canceled["slippage"], canceled["fills"]), ("0.00", "0.00", []))
+        filled = sim.record("fill", b.now(), reference="1000", side="buy", quantity=1)
+        self.assertEqual((filled["fees"], filled["slippage"], filled["fills"][0]["price"]),
+                         ("1.00", "2.00", "1002.00"))
+        with self.assertRaises(PermissionError):
+            self.simulator().record("fill", b.now(), reference="1000", side="buy", quantity=1)
 
-        def mark(price):
-            # The verifier observes net equity. Model a $1 fee once per simulated fill
-            # in the fixture, never per order or replay. Slippage is in the fill price.
-            cash = 100000 - sum(int(f["price"]) + 1 for f in b.fills)
-            b.positions = [dict(symbol="FIXTURE", qty="1", market_value=str(price))]
-            b.equity = str(cash + price)
-
-        b.advance(148)
-        mark(977)  # A $23 gross decline becomes $26 net, crossing the $25 cap.
+        b.advance(149)
+        _feed(b, sim.record("mark", b.now(), reference="977"))
+        with self.assertRaises(PermissionError):  # no intervening recovery can hide the loss
+            self.simulator().record("mark", b.now(), reference="1100")
         breach = self.observe()
         self.assertEqual(breach["paper_pnl_usd"], -26)
         self.assertEqual(breach["verdict"], "FALSIFIED")
-        self.assertFalse(_simulate_fill(b, breach))
+        sim.sync()
+        b.advance()
+        with self.assertRaises(PermissionError):
+            sim.record("fill", b.now(), reference="977", side="buy", quantity=1)
 
-        b.advance(150)  # inclusive cutoff
-        mark(1100)
+        b.advance(139)  # recover ten seconds before cutoff, while still in the fill window
         worker = multiprocessing.get_context("spawn").Process(
             target=_resume_verifier, args=(self.state, self.ledger, b))
         worker.start()
@@ -135,13 +159,16 @@ class Closeout(unittest.TestCase):
         self.assertEqual(recovered["paper_pnl_usd"], 97)
         self.assertEqual(recovered["current_drawdown_usd"], 0)
         self.assertGreater(recovered["excess_return_pct"], float(recovered["registration"]["BAR"]))
-        self.assertFalse(_simulate_fill(b, recovered))
-        self.assertEqual((len(b.orders), len(b.fills)), (2, 1))
+        self.assertEqual(self.simulator().snapshot()["fills"], filled["fills"])
 
+        b.advance(10)
+        _feed(b, sim.record("mark", b.now(), reference="1100"))
+        at_cutoff = self.observe()
+        sim.sync()
         closed = self.close()
+        sim.sync()
         self.assertTrue(closed["cutoff_reached"])
-        for observation in (breach, recovered, closed):
-            # The receipt intentionally omits order status. Check the private fixture pages too.
+        for observation in (breach, recovered, at_cutoff, closed):
             page = next(p for p in observation["pulls_this_cycle"] if p.startswith("alpaca_order_pages_"))
             self.assertEqual(json.loads(next(self.state.rglob(page)).read_bytes()), [b.orders])
             coverage = observation["coverage"]
@@ -161,10 +188,116 @@ class Closeout(unittest.TestCase):
         result = subprocess.check_output([
             sys.executable, "-I", "-B", "paper_receipt.py", "verify",
             "--key", str(self.trust / "verifier.pub"), "--revision", revision,
-            "--registration", hashlib.sha256(REG.encode()).hexdigest(),
+            "--registration", hashlib.sha256(self.registration.encode()).hexdigest(),
             "--tip", closed["receipt_sha256"], "receipt.json",
         ], cwd=review, env={}, text=True, timeout=20)
         self.assertIn("signed receipt consistent | FALSIFIED", result)
+
+    def test_simulator_requires_frozen_costs_and_existing_book(self):
+        for text in (REG, SIM_REG.replace(": 20\n", ": NaN\n"), SIM_REG.replace(": 1.00", ": -1"),
+                     SIM_REG + "PAPER_FEE_USD_PER_FILL: 0\n", SIM_REG + "PAPER_OTHER: 1\n"):
+            with self.subTest(registration=text), self.assertRaises(ValueError):
+                PaperSimulator(self.state, edge.EDGE, text)
+        sim = self.simulator(create=True)
+        changed = SIM_REG.replace(": 20\n", ": 21\n")
+        with self.assertRaises(ValueError):
+            PaperSimulator(self.state, edge.EDGE, changed).snapshot()
+        sim.costs = (0, 0, 0)
+        with self.assertRaises(ValueError):
+            sim.snapshot()
+        with self.assertRaises(FileExistsError):
+            self.simulator(create=True)
+        sim.db.unlink()
+        with self.assertRaises(sqlite3.OperationalError):
+            self.simulator().snapshot()
+
+    def test_simulator_rejects_stale_and_interrupted_sources(self):
+        sim = self.simulator(create=True)
+        before = sim.snapshot()
+        b = self.b
+        b.advance()
+        valid_time = b.now()
+        b.advance(180)
+        with self.assertRaises(ValueError):
+            sim.record("fill", b.now(), reference="10", side="buy", quantity=1)
+        b.advance(119)
+        with self.assertRaises(PermissionError):
+            sim.record("fill", b.now(), reference="10", side="buy", quantity=1)
+        runtime = json.loads(edge.RUNTIME.read_bytes())
+        next(iter(runtime["registrations"].values()))["incomplete"] = True
+        edge.RUNTIME.write_bytes(receipt.canonical(runtime))
+        with self.assertRaises(ValueError):
+            sim.record("fill", valid_time, reference="10", side="buy", quantity=1)
+        self.assertEqual(sim.snapshot(), before)
+
+    def test_simulator_rejects_valid_earlier_signed_tip_after_stop(self):
+        sim = self.simulator(create=True)
+        runtime = edge.RUNTIME.read_bytes()
+        old, signature = archive._pair(edge.EDGE)
+        self.b.advance()
+        _feed(self.b, sim.record("fill", self.b.now(), reference="1000", side="buy", quantity=1))
+        self.b.advance()
+        _feed(self.b, sim.record("mark", self.b.now(), reference="900"))
+        self.assertEqual(self.observe()["verdict"], "FALSIFIED")
+        self.b.advance()
+        with self.assertRaises(ValueError):  # missed sync is never a permit
+            sim.record("fill", self.b.now(), reference="900", side="buy", quantity=1)
+        sim.sync()
+        before = sim.snapshot()
+        # Rewind the entire synthetic verifier to a genuine, signed PENDING.
+        edge.RUNTIME.write_bytes(runtime)
+        edge.EDGE.write_bytes(old)
+        Path(str(edge.EDGE) + ".sig").write_bytes(signature)
+        (self.history / "000000002").rename(self.root / "detached")
+        with self.assertRaises(ValueError):
+            self.simulator().sync()
+        with self.assertRaises(ValueError):
+            self.simulator().record("fill", self.b.now(), reference="900", side="buy", quantity=1)
+        self.assertEqual(self.simulator().snapshot(), before)
+
+    def test_simulator_early_last_mark_cannot_be_revised_after_close(self):
+        sim = self.simulator(create=True)
+        self.b.advance(150)
+        _feed(self.b, sim.record("mark", self.b.now(), reference="100"))
+        self.observe()
+        sim.sync()
+        self.b.advance()
+        within_window = self.b.now()
+        self.b.advance(149)
+        self.close()
+        sim.sync()
+        with self.assertRaises(PermissionError):
+            self.simulator().record("mark", within_window, reference="101")
+
+    def test_simulator_will_not_fill_against_missing_evidence(self):
+        sim = self.simulator(create=True)
+        before = sim.snapshot()
+        self.b.advance()
+        next(self.state.rglob("alpaca_account_*.json")).unlink()
+        with self.assertRaises(ValueError):
+            sim.record("fill", self.b.now(), reference="100", side="sell", quantity=1)
+        self.assertEqual(sim.snapshot(), before)
+
+    def test_simulator_permit_renews_only_on_fresh_reconciled_pending(self):
+        sim = self.simulator(create=True)
+        self.b.advance()
+        _feed(self.b, sim.record("fill", self.b.now(), reference="100", side="buy", quantity=2))
+        self.assertEqual(self.observe()["verdict"], "PENDING")
+        sim.sync()
+        self.b.advance()
+        view = self.simulator().record("fill", self.b.now(), reference="100", side="sell", quantity=2)
+        self.assertEqual((view["fees"], view["slippage"], view["positions"]), ("2.00", "0.80", []))
+        _feed(self.b, view)
+        self.assertEqual(self.observe()["paper_pnl_usd"], -2.80)
+        sim.sync()
+        self.b.advance()
+        self.b.equity = "100000"  # a mismatched fee-free mark cannot unlock another fill
+        self.observe()
+        with self.assertRaises(ValueError):
+            sim.sync()
+        with self.assertRaises(ValueError):
+            self.simulator().record("fill", self.b.now(), reference="100", side="sell", quantity=1)
+        self.assertEqual(sim.snapshot(), view)
 
     def test_automatic_private_history_and_redacted_closeout(self):
         start = archive._pair(edge.EDGE)
@@ -328,6 +461,27 @@ class Closeout(unittest.TestCase):
         self.assertEqual(status(self.first), "PROVISIONAL")
         self.assertTrue(status(result).startswith("VERIFIED"))
         self.assertTrue(status(dict(result, verdict="FALSIFIED")).startswith("REJECTED"))
+
+
+class AlternateCosts(SignedFixture):
+    registration = (REG + "PAPER_MODEL: offline-v1\nPAPER_FEE_USD_PER_FILL: 0.25\n"
+                    "PAPER_SLIPPAGE_BPS: 1\nPAPER_BORROW_BPS_PER_YEAR: 1000\n")
+
+    def test_configured_short_costs_survive_restart_without_double_charging(self):
+        sim = self.simulator(create=True)
+        b = self.b
+        b.advance()
+        sim.record("fill", b.now(), reference="1000", side="sell", quantity=100)
+        for seconds, borrow, net in ((149, "0.05", -10.30), (150, "0.09", -10.34)):
+            b.advance(seconds)
+            sim = self.simulator()
+            view = sim.record("mark", b.now(), reference="1000")
+            self.assertEqual(view["fills"][0]["price"], "999.90")
+            self.assertEqual((view["fees"], view["slippage"], view["borrow"]), ("0.25", "10.00", borrow))
+            self.assertEqual(view, sim.snapshot())
+            _feed(b, view)
+            self.assertEqual(self.observe()["paper_pnl_usd"], net)
+            sim.sync()
 
 
 if __name__ == "__main__":

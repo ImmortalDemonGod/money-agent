@@ -64,3 +64,41 @@ The guard can stop at a positive paper score before closure. A drawdown breach
 permanently falsifies the evaluation, even after recovery. The guard reports
 `FALSIFIED` without itself enforcing a trading stop. Neither review nor a positive
 paper score authorizes real capital.
+
+## Offline simulator prototype
+
+The [adapter](../../bin/rails/paper_simulator.py) has no broker transport, real
+instrument input or live mode. Only the [offline tests](../../tests/test_paper_closeout.py)
+wire it to the verifier. They supply a synthetic clock, benchmark and marks.
+Run `python3 -B tests/test_paper_closeout.py -v` from a clean checkout with
+OpenSSH. The exercise uses disposable signatures and does not start Run 3.
+
+The full frozen registration text binds four required lines through its signed
+SHA-256. Set `PAPER_MODEL` to `offline-v1` and explicitly supply each decimal
+input below, including zeros. Test values are fixtures. No costs have been
+selected for an operational evaluation.
+
+| Registration field | Calculation |
+|---|---|
+| `PAPER_FEE_USD_PER_FILL` | One fixed USD fee for each complete simulated fill. Cancellations cost zero. |
+| `PAPER_SLIPPAGE_BPS` | Adverse adjustment to the unadjusted reference price on each side. Round the resulting price to cents, half up. |
+| `PAPER_BORROW_BPS_PER_YEAR` | Accrue on the previous marked short notional for elapsed seconds on a 365-day basis. Round cumulative borrow to cents, half up. |
+
+Keep the simulator inside an isolated verifier-owned workspace. Serialize
+observations and events. Create one private SQLite book at signed genesis.
+Reopen that book on restart. Call `sync()` after every signed observation.
+Only fresh, reconciled `PENDING` evidence permits a simulated fill, at most
+one per observation. A new valuation must be observed before any further
+event. After a risk stop only marks may continue until closure. A closed
+book accepts no events. The simulator consumes locally authenticated
+checkpoints without requesting an independent review for each fill.
+
+The prototype replays whole units of a single synthetic instrument. It does
+not model partial execution, market liquidity or intraperiod price paths.
+The receipt authenticates the signed thresholds and result. Reproducing
+the costs requires the private event history and frozen inputs. A coordinated
+rollback of every local copy needs an independent checkpoint to detect.
+Before any operational evaluation, validate the chosen inputs and benchmark,
+time source, observation cadence, persistence and exclusive use of the stop
+by the intended paper driver. The existing guard and operational verifier
+loop have not been changed to run this prototype.
