@@ -2,53 +2,65 @@
 
 **Paper only.** Run 3 has not started. No customer acquisition, real capital or live orders.
 
-**Pin once at setup. Review at closeout.** The same operator can do both.
-No fill requires a reviewer, manual approval, public-key handoff or network
-call to a verification service.
+**Pin once at setup. Review at closeout.** The same operator can do both. No fill
+waits for a reviewer, manual approval, key handoff or verification service.
 
-## What happens when
+## What the verifier does
 
-1. **Setup.** Keep the private signing key with the verifier. Save its Ed25519
-   public key on the review side through an existing, separately trusted channel.
-   Never accept a key supplied by the evidence bundle as its own authority.
-   Reconfirm through that channel if the key changes.
-2. **During the run.** The [verifier loop](../../bin/verifier_loop.sh#L178-L197)
-   records observations. With signing provisioned,
-   [the verifier signs them automatically](../../bin/edge_pnl.py#L523-L540).
-   Retain each `edge.json` and its `.sig` privately through closure. [Ledger rotation](../../bin/verifier_loop.sh#L249-L267)
-   can remove earlier versions. Keep existing [ledger checks](../../bin/truth.py#L69-L107)
-   active. Independent receipt review is outside order execution.
-3. **Closeout.** Obtain the expected source revision, frozen registration hash
-   and closing `receipt_sha256` separately from the bundle. These are run-specific
-   checks. On the verifier side, [export](../../bin/rails/paper_receipt.py#L204-L243)
-   the ordered signed history. A separate step must sign the exact output under
-   `money-agent-paper-receipt-v1`. The reviewer runs `verify` offline on the
-   scrubbed bundle and its `.sig` with the pinned key and those three values.
+1. **At setup**, keep the private Ed25519 signing key on the verifier. Pin the
+   public key once on the review side through a separate, trusted channel.
+   An unsigned start cannot produce a signed history retroactively.
+2. **During the run**, the [verifier](../../bin/edge_pnl.py) signs observations
+   when provisioned. Before each checkpoint, it [retains a private copy](../../bin/rails/paper_archive.py)
+   of each signed snapshot and checks the retained history against the checkpoint.
+   The archive survives ledger rotation. Never share source snapshots, private
+   state, broker pulls or the signing key.
+3. **After the deadline**, the first complete closeout checks the signed chain
+   from the freeze through the explicit cutoff. The verifier signs the exact
+   scrubbed export under `money-agent-paper-receipt-v1` and installs the two
+   files together. No independent review key is needed on the verifier.
 
-## How to report a result
+Under the verifier’s private `MONEY_AGENT_STATE/paper-history/<evidence_id>/`,
+`history/` holds the numbered snapshots. Only `closeout/receipt.json` and
+`closeout/receipt.json.sig` are intended for the reviewer. A packaging failure
+leaves the closed score and history intact. The [loop](../../bin/verifier_loop.sh)
+logs the delay and retries the same closing digest on a later cycle without
+another broker pull. A rolled-back ledger or damaged archive requires reconciliation.
 
-| Situation | Operator action |
+## Check a closed run offline
+
+Use the [standalone reviewer](../../bin/rails/paper_receipt.py) with Python and
+OpenSSH. Obtain the expected source revision, registration SHA-256 and **closing**
+`receipt_sha256` through a trusted channel independent of the bundle. The closing
+digest refers to the final record. The file digest is a different value.
+
+```sh
+python3 -I bin/rails/paper_receipt.py verify \
+  --key "$TRUST/verifier.pub" --revision "$REVISION" \
+  --registration "$REGISTRATION" --tip "$CLOSING_TIP" \
+  "$BUNDLE/receipt.json"
+```
+
+For the optional review display, keep `verifier.pub` and `pins.json` in a
+trusted directory separate from the bundle. The JSON object has three string
+fields, `revision`, `registration` and `tip`, with the same values as above.
+Point `PAPER_REVIEW_TRUST_DIR` there and `PAPER_REVIEW_BUNDLE` at the scrubbed
+JSON file. Keep the directories separate with neither inside the other.
+[Edge status](../../bin/edge.py) and [supervision](../../bin/supervise.sh)
+recheck the exact closed receipt when displaying the score. No approval flag
+or review result is written into the ledger. The standalone check works without
+a repository checkout, broker account or network connection.
+
+## Read the two results separately
+
+| Situation | Meaning and action |
 |---|---|
-| Only review or public-key handoff is unavailable | Keep paper logs and signed records. Report **provisional — independently unverified**. This delay alone does not halt paper operation. |
-| A signature fails, the key conflicts, or broker history is incomplete, stale or inconsistent | Reject the affected evidence and investigate. Preserve the records and all existing operational halts. Never substitute a new key or bypass a failed check. |
-| The risk cap was breached | Keep [`FALSIFIED`](../../bin/edge_pnl.py#L495-L504) even after recovery. A signed receipt can confirm a failed evaluation. |
-| Receipt checks pass | Report the paper verdict and receipt integrity separately. Recalculating performance requires controlled access to the underlying evidence. |
+| Open run, missing reviewer, or delayed public-key handoff | **PROVISIONAL**. Keep the paper logs. A review delay alone does not halt paper operation. |
+| Wrong signer, mismatched trusted values, or invalid bundle | **REJECTED**. Investigate the evidence. Never trust a replacement key offered in the bundle. |
+| Valid signed receipt | **VERIFIED** applies to receipt integrity. A failed paper score stays `FALSIFIED`. Recalculating performance requires controlled access to the underlying evidence. |
+| Operational signature loss, archive damage, incomplete or stale history | Preserve the evidence and existing [guard](../../bin/guard.py) halts. A review cannot clear an operational failure. |
 
-## Implementation limits
-
-Checked at [993464de](https://github.com/ImmortalDemonGod/money-agent/commit/993464de550d7eb65521c532e3f1d8dfe135d446).
-The code allows an unsigned start. Losing an active signer or a signing
-failure [blocks checkpoint advancement](../../bin/edge_pnl.py#L248-L261).
-Unsigned history cannot pass export. The loop does not automate final bundle
-signing or track independent review status.
-
-[The guard](../../bin/guard.py#L339-L372) can stop at a positive paper score
-before closure. It reports `FALSIFIED` without itself enforcing a trading stop.
-[The status display](../../bin/supervise.sh#L144-L149) can show a positive score
-before receipt review. Keep the review label separate from `edge.json`.
-Setting `verified` to false solely for a review delay would trigger the
-[operational integrity halt](../../bin/guard.py#L32-L47).
-
-**Proposed follow-up.** Automate snapshot retention and closeout signing.
-Display independent review separately, defaulting to provisional. Keep guard
-and execution decisions unchanged.
+The guard can stop at a positive paper score before closure. A drawdown breach
+permanently falsifies the evaluation, even after recovery. The guard reports
+`FALSIFIED` without itself enforcing a trading stop. Neither review nor a positive
+paper score authorizes real capital.

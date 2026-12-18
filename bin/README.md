@@ -62,18 +62,18 @@ remote branch protection.
 ## Paper receipts at closeout
 
 **Pin the verifier’s public key once. Check the receipt after the run closes.**
-The verifier keeps the private key. Use an existing trusted channel separate
-from the bundle to save the Ed25519 public key for review. Reject a replacement
-offered by the bundle itself. The same operator can do both jobs.
+Keep the private Ed25519 key on the verifier. Obtain the public key for
+review through an existing trusted channel separate from the evidence bundle.
+No second person, manual approval, network service or reviewer check per fill
+is needed.
 
-A provisioned verifier signs observations automatically. No fill waits for
-a second person, manual approval, a reviewer’s key check or an online
-verification service. Existing ledger signature and safety checks still apply.
+[`paper_archive.py`](rails/paper_archive.py) automatically retains signed
+observations privately and signs the scrubbed closeout on a provisioned verifier.
+[`paper_receipt.py`](rails/paper_receipt.py) verifies the closed bundle offline
+using the independently pinned key and expected run values. A signature alone
+does not confer independent review.
 
-[`paper_receipt.py`](rails/paper_receipt.py) has two offline modes. The `export`
-command checks signed snapshots. The output needs a separate signature
-from the verifier at closeout.
-The reviewer uses `verify` on the scrubbed bundle and its detached signature.
-If only review or the public-key handoff is unavailable, keep the logs and
-report **provisional — independently unverified**. Leave the operational
-verdict and guard intact. See the [Run 3 handoff](../docs/runbooks/RUN3_OPERATOR_HANDOFF.md).
+The score and independent review are separate. If the reviewer or key handoff
+is unavailable, preserve the records and label the result **provisional**.
+Existing ledger signature, freshness and risk checks still apply.
+See the [Run 3 handoff](../docs/runbooks/RUN3_OPERATOR_HANDOFF.md).

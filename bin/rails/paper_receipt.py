@@ -4,7 +4,7 @@ Export expects ordered, signed edge.json snapshots, each with an adjacent .sig.
 For long histories pass '-' and supply one path per line on standard input.
 Use the trusted verifier .pub, expected source commit, registration SHA-256 and
 final receipt_sha256 obtained independently. Export emits canonical JSON to stdout.
-An authorized attester must separately sign those exact bytes with OpenSSH under
+The provisioned verifier signs those exact bytes at closure under
 money-agent-paper-receipt-v1. Verify expects the detached signature at BUNDLE.sig.
 Never distribute the input snapshots. See tests/test_paper_receipt.py for an
 end-to-end example with disposable test signatures.
@@ -20,6 +20,7 @@ import datetime as dt
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -30,7 +31,7 @@ POLICY = "paper-events-v1"
 NAMESPACE = "money-agent-paper-receipt-v1"
 SOURCE_NAMESPACE = "money-agent-ledger"
 SOURCE_FILES = ("bin/edge_pnl.py", "bin/prereg.py", "bin/rails/__init__.py",
-                "bin/rails/edge_events.py", "bin/rails/paper_receipt.py")
+                "bin/rails/edge_events.py", "bin/rails/paper_receipt.py", "bin/rails/paper_archive.py")
 FIXED = ("schema", "policy", "revision", "registration_sha256", "frozen_at",
          "resolve_by", "max_gap_s")
 FACTS = ("observed_at", "through", "manifest_sha256", "complete", "eligible",
@@ -188,7 +189,7 @@ def load(data):
 def authenticated(path, key, namespace):
     """Pin one external public key. Never trust a key or a signer list from the bundle."""
     data = path.read_bytes()
-    lines = key.read_bytes().splitlines()
+    lines = (key if isinstance(key, bytes) else key.read_bytes()).splitlines()
     require(len(lines) == 1)
     kind, blob, *_ = lines[0].split()
     require(kind == b"ssh-ed25519" and re.fullmatch(rb"[A-Za-z0-9+/]+=*", blob))
@@ -201,7 +202,61 @@ def authenticated(path, key, namespace):
     return data
 
 
+def export_records(paths, key):
+    records = []
+    worst, frozen = 0.0, None
+    for path in paths:
+        edge = load(authenticated(path, key, SOURCE_NAMESPACE))
+        row = project(edge)
+        if frozen is None:
+            frozen = edge["registration"]
+        require(frozen == edge["registration"])
+        worst = max(worst, edge["current_drawdown_usd"])
+        require(worst == edge["max_drawdown_usd_observed"])
+        require(digest(row) == edge["receipt_sha256"])
+        records.append(row)
+    return records
+
+
+def verify_bundle(path, key, revision, registration, tip):
+    data = authenticated(path, key, NAMESPACE)
+    records = load(data)
+    require(data == canonical(records))
+    return check(records, revision, registration, tip)
+
+
+def review_status(edge):
+    """Display only. A score, a locally signed file or a cached label cannot confer review."""
+    if not edge.get("verified") or edge.get("registration_intact") is False:
+        return "UNVERIFIED (source evidence)"
+    trust, bundle = os.getenv("PAPER_REVIEW_TRUST_DIR"), os.getenv("PAPER_REVIEW_BUNDLE")
+    if not edge.get("cutoff_reached") or not (trust and bundle):
+        return "PROVISIONAL"
+    try:
+        folder, path = Path(trust).resolve(), Path(bundle).resolve()
+        key, pins = folder / "verifier.pub", folder / "pins.json"
+        require(folder not in path.parents and path.parent not in folder.parents)
+        require(not key.is_symlink() and not pins.is_symlink())
+        expected = load(pins.read_bytes())
+        require(expected == {"revision": edge["source_revision"],
+                             "registration": edge["registration"]["sha256"],
+                             "tip": edge["receipt_sha256"]})
+        require(digest(project(edge)) == expected["tip"])
+        if path.is_file():
+            require(Path(str(path) + ".sig").is_file())
+        require(verify_bundle(path, key, **expected) == edge["verdict"])
+        return "VERIFIED (receipt integrity only)"
+    except FileNotFoundError:
+        return "PROVISIONAL (review unavailable)"
+    except (ValueError, TypeError, KeyError, IndexError, OverflowError, RecursionError,
+            OSError, subprocess.SubprocessError):
+        return "REJECTED (check evidence and pins)"
+
+
 def main():
+    if sys.argv[1:] == ["status"]:
+        print(review_status(load(sys.stdin.buffer.read())))
+        return 0
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("export", "verify"))
     parser.add_argument("--key", type=Path, required=True, help="independently pinned Ed25519 .pub")
@@ -212,29 +267,14 @@ def main():
     args = parser.parse_args()
     try:
         if args.mode == "export":
-            records = []
-            worst, frozen = 0.0, None
             paths = ((Path(line.rstrip("\n")) for line in sys.stdin)
                      if args.files == [Path("-")] else args.files)
-            for path in paths:
-                edge = load(authenticated(path, args.key, SOURCE_NAMESPACE))
-                row = project(edge)
-                if frozen is None:
-                    frozen = edge["registration"]
-                require(frozen == edge["registration"])
-                worst = max(worst, edge["current_drawdown_usd"])
-                require(worst == edge["max_drawdown_usd_observed"])
-                require(digest(row) == edge["receipt_sha256"])
-                records.append(row)
-        else:
-            require(len(args.files) == 1)
-            data = authenticated(args.files[0], args.key, NAMESPACE)
-            records = load(data)
-            require(data == canonical(records))
-        verdict = check(records, args.revision, args.registration, args.tip)
-        if args.mode == "export":
+            records = export_records(paths, args.key)
+            check(records, args.revision, args.registration, args.tip)
             sys.stdout.buffer.write(canonical(records))
         else:
+            require(len(args.files) == 1)
+            verdict = verify_bundle(args.files[0], args.key, args.revision, args.registration, args.tip)
             print(f"PAPER ONLY | signed receipt consistent | {verdict} | no broker replay")
         return 0
     except (ValueError, TypeError, KeyError, IndexError, OverflowError, RecursionError,

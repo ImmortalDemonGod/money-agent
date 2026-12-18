@@ -68,6 +68,7 @@ def register() -> int:
 
 def status() -> int:
     import truth as _t
+    from rails import paper_receipt
     try:
         e, src = _t.load("edge.json")
     except RuntimeError as ex:
@@ -76,6 +77,9 @@ def status() -> int:
         return 1
     grounded = src in _t.GROUNDED_SOURCES
     print(f"source: {src}{'' if grounded else '  (UNGROUNDED -- do not cite this)'}")
+    if e.get("evidence_protocol") == paper_receipt.POLICY or e.get("verdict") not in (None, "NONE"):
+        print(f"  independent review: {paper_receipt.review_status(e) if grounded else 'UNVERIFIED'}")
+        print("  paper score and operational facts:")
     for k in ("verdict", "registration_intact", "verified", "paper_pnl_usd", "equity_usd",
               "baseline_equity_usd", "filled_orders_since_freeze", "computed_at"):
         if k in e:

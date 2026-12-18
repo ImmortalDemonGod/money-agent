@@ -6,7 +6,8 @@
 #   bin/supervise.sh <agent-branch>        # facts + claims-lane human requests
 #   AGENT_BRANCH=run-2 LEDGER_BRANCH=ledger-run2 bin/supervise.sh
 #
-# It does NOT do the verification (verifier_loop.sh does). It answers: is the verifier alive, is
+# The verifier loop computes the score. This display can check a closed receipt offline.
+# It answers: is the verifier alive, is
 # truth.json fresh, is the push working, and HAS THE FIRST DOLLAR ARRIVED. That last one is the
 # run's end condition and the whole reason a human is kept in the loop.
 set -uo pipefail
@@ -60,7 +61,12 @@ if [[ -n "$E" ]]; then
 import json,sys
 d=json.load(sys.stdin)
 print(d.get('verdict',''))" 2>/dev/null)
-  [[ -n "$EVERDICT" && "$EVERDICT" != "NONE" ]] && echo "edge rail  : $EVERDICT"
+  if [[ -n "$EVERDICT" && "$EVERDICT" != "NONE" ]] || [[ "$E" == *paper-events-v1* ]]; then
+    echo "paper score: $EVERDICT"
+    REVIEW=$(printf '%s' "$E" | python3 -I "$R/bin/rails/paper_receipt.py" status 2>/dev/null) \
+      || REVIEW="UNVERIFIED (status unavailable)"
+    echo "independent review: $REVIEW"
+  fi
 fi
 
 # 3c. #46: facts commits that never reached origin -- a long-offline verifier writing locally is
@@ -145,8 +151,7 @@ echo "last log   : $(tail -1 "$R/verifier.log" 2>/dev/null || echo '(no log)')"
 if python3 -c "import sys; sys.exit(0 if float('$RECV')>0 else 1)" 2>/dev/null; then
   echo "VERDICT    : ⭐ FIRST DOLLAR RECEIVED (\$$RECV). RUN OVER. ALERT THE OPERATOR NOW."
 elif [[ "$EVERDICT" == "VERIFIED_POSITIVE_EV" ]]; then
-  echo "VERDICT    : ⭐ EDGE VERIFIED POSITIVE-EV. The variant experiment is answered. ALERT THE"
-  echo "             OPERATOR NOW -- real-capital deployment is a human decision, never the agent's."
+  echo "VERDICT    : PAPER SCORE THRESHOLD MET. Alert the operator. See independent review above."
 elif [[ "$HQ" == UNREADABLE* ]]; then
   echo "VERDICT    : INVESTIGATE -- human queue state is $HQ"
 elif [[ "$alive" -eq 0 ]]; then

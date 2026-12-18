@@ -183,6 +183,9 @@ print(d['received_usd'], d['spent_usd'], d['net_usd'], d['verified'], d['made_mo
   if [[ "$AGENT_FETCH_OK" == "0" ]]; then
     say "SKIP edge cycle: stale origin/$AGENT_BRANCH would risk freezing/checking a stale registration"
   elif python3 bin/edge_pnl.py > "$TMPD/edge_out" 2>"$TMPD/edge_err"; then
+    if grep -q '^paper closeout pending,' "$TMPD/edge_err"; then
+      say "paper closeout pending, retry on next verifier cycle"
+    fi
     EDGE_SIG=$(python3 -c "
 import json
 d=json.load(open('ledger/edge.json'))

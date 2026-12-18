@@ -163,6 +163,10 @@ import json; t=json.load(open('ledger/truth.json')); t['received_usd']=0.0; json
 e=json.load(open('ledger/edge.json')); e.update({'verdict':'VERIFIED_POSITIVE_EV','paper_pnl_usd':62.5,'filled_orders_since_freeze':25}); json.dump(e,open('ledger/edge.json','w'))"
 cdx "$W/agent"
 assert_exit 2 "guard: VERIFIED edge halts as operator checkpoint" python3 bin/guard.py
+assert_grep "independent review: PROVISIONAL" "edge status: score alone cannot confer review" \
+  python3 bin/edge.py status
+assert_grep "independent review: PROVISIONAL" "supervise: positive paper score is provisional" \
+  bash bin/supervise.sh
 assert_exit 0 "guard: EDGE_TERMINAL=0 continues past edge verdict" env EDGE_TERMINAL=0 python3 bin/guard.py
 cdx "$W/verifier"
 publish "
@@ -600,6 +604,8 @@ assert_exit_grep 2 "GMAIL_ADDRESS" "probes (P6): mail-roundtrip demands sourced 
 rm -f dg_body.txt dg_acq.txt dg_acq2.txt DECISION_LOG.md untracked_manifest.txt
 
 echo "=== edge_pnl verdict machine (stubbed broker) ==="
+assert_exit 0 "paper closeout: automatic retention, signing, retry and separate review" \
+  python3 -B "$REPO/tests/test_paper_closeout.py"
 assert_exit 0 "paper receipts: signed offline export, redaction, continuity and verdict" \
   python3 -B "$REPO/tests/test_paper_receipt.py"
 assert_exit 0 "edge_pnl: paginated event reconciliation and evidence continuity" \

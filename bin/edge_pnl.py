@@ -77,7 +77,7 @@ STATE_DIR = Path(os.environ.get("MONEY_AGENT_STATE",
 # the sim verdict-walk is the behavior-identical proof.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import prereg
-from rails import edge_events, paper_receipt
+from rails import edge_events, paper_archive, paper_receipt
 FROZEN = STATE_DIR / "edge_registration.json"  # kept for reference; prereg owns the file now
 
 ALPACA_BASE = os.environ.get("ALPACA_PAPER_BASE", "https://paper-api.alpaca.markets")
@@ -204,7 +204,7 @@ def committed_registration() -> tuple[str | None, str | None]:
 
 
 def _save_runtime(registration_sha: str, state: dict) -> None:
-    """Replace the current freeze's checkpoint atomically before publishing its verdict."""
+    """Replace the current freeze's private checkpoint atomically."""
     tmp = tempfile.NamedTemporaryFile(mode="w", dir=STATE_DIR, delete=False)
     path = Path(tmp.name)
     try:
@@ -246,18 +246,33 @@ def _continuity(frozen, state, fresh, at, deadline):
 
 
 def _complete(out: dict, state: dict) -> int:
-    """Keep the interruption marker until a provisioned signer actually succeeds."""
+    """A signed checkpoint must have a durable private snapshot and signature."""
     signing = (STATE_DIR / "verifier_signing_key").exists()
-    if (state.get("signed_receipts") and not signing) or not _publish(out):
+    pending = None
+    try:
+        if (state.get("signed_receipts") and not signing) or not _publish(out):
+            raise ValueError("source signature unavailable")
+        if signing:
+            state, pending = paper_archive.retain(STATE_DIR, EDGE, out, state)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         _publish({"computed_at": _now(), "rail": "alpaca_paper", "verified": False,
                   "evidence_protocol": "paper-events-v1", "verdict": "NONE",
-                  "errors": ["paper observation signature unavailable"]})
+                  "errors": ["paper signature or signed history unavailable"]})
         return 2
-    _save_runtime(out["registration"]["sha256"], {
+    checkpoint = {
         **state, "signed_receipts": signing, "last_observation": out,
         "peak_equity_usd": out["peak_equity_usd"],
         "max_drawdown_usd_observed": out["max_drawdown_usd_observed"],
-    })
+    }
+    _save_runtime(out["registration"]["sha256"], checkpoint)
+    if pending:
+        try:
+            checkpoint["bundle_sha256"] = paper_archive.release(*pending)
+            _save_runtime(out["registration"]["sha256"], checkpoint)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            # Preserve the completed paper observation. Subsequent expiry
+            # cycles retry the exact same tip without another broker pull.
+            print("paper closeout pending, retry on next verifier cycle", file=sys.stderr)
     return 0
 
 
