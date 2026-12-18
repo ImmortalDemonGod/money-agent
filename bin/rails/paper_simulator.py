@@ -95,6 +95,10 @@ def _replay(book, costs):
                 fees=str(_money(fees)), slippage=str(_money(slippage)), borrow=str(_money(borrow)))
 
 
+class LatchedStop(PermissionError):
+    """A terminal paper verdict prohibits further simulated actions."""
+
+
 class PaperSimulator:
     """One private book per freeze. Only create() may initialize it, at signed genesis."""
 
@@ -235,8 +239,10 @@ class PaperSimulator:
                 raise ValueError("new or rolled-back observation, sync required")
             if book["closed"] or book["marked"]:
                 raise PermissionError("closed simulation or valuation awaiting a signed observation")
-            if kind != "mark" and (book["stopped"] or book["consumed"] or now >= deadline):
-                raise PermissionError("paper simulation stopped or observation consumed")
+            if kind != "mark" and book["stopped"]:
+                raise LatchedStop("paper simulation stopped")
+            if kind != "mark" and (book["consumed"] or now >= deadline):
+                raise PermissionError("observation consumed or at deadline")
             if (now <= observed or now > deadline
                     or (now - observed).total_seconds() > book["identity"]["max_gap_s"]
                     or (book["events"] and now < receipt.timestamp(book["events"][-1][1]))):

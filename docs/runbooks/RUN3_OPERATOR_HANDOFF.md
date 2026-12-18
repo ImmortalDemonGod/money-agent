@@ -68,10 +68,36 @@ paper score authorizes real capital.
 ## Offline simulator prototype
 
 The [adapter](../../bin/rails/paper_simulator.py) has no broker transport, real
-instrument input or live mode. Only the [offline tests](../../tests/test_paper_closeout.py)
-wire it to the verifier. They supply a synthetic clock, benchmark and marks.
-Run `python3 -B tests/test_paper_closeout.py -v` from a clean checkout with
-OpenSSH. The exercise uses disposable signatures and does not start Run 3.
+instrument input or live mode. The [fixture entrypoint](../../bin/paper_offline.py)
+uses the existing private simulator book. The [tests](../../tests/test_paper_closeout.py)
+supply a synthetic clock, benchmark and marks. From a clean checkout with
+Python 3.11+ and OpenSSH, run the subprocess checks with
+
+```sh
+python3 -B tests/test_paper_closeout.py -v OfflineEntrypoint
+```
+
+The tests create disposable signed evidence. They do not start Run 3.
+The verifier owns setup and creates the book once at signed genesis.
+Inside that isolated fixture workspace, each new process runs
+`python3 -I -B /path/to/bin/paper_offline.py --offline-v1` and reads one
+UTF-8 JSON object from stdin, up to 2048 bytes. The workspace fixes the
+paths `private/`, `ledger/edge.json` and `EDGE_REGISTRATION.md`.
+The command has no reset, initialization, transport override or default mode.
+
+| Fixture request | Required fields |
+|---|---|
+| Synchronize the latest signed checkpoint | `kind` set to `sync` |
+| Valuation | `kind` set to `mark`, `at`, `reference` |
+| Simulated cancellation | `kind` set to `cancel`, `at`, `side`, `quantity` |
+| Simulated fill | `kind` set to `fill`, `at`, `side`, `quantity`, `reference` |
+
+Each event first synchronizes the local signed observation. All mutations
+go through the same persisted simulator checks. The fixture supplies `at`
+as a synthetic UTC timestamp. Exit 0 acknowledges the fixture request only.
+Exit 3 reports a latched stop. Exit 2 rejects other invalid requests, missing
+evidence or ineligible events. A delayed independent review never grants
+or revokes a fill. Acknowledging a checkpoint cannot clear a stop.
 
 The full frozen registration text binds four required lines through its signed
 SHA-256. Set `PAPER_MODEL` to `offline-v1` and explicitly supply each decimal

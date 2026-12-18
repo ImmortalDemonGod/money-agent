@@ -116,6 +116,129 @@ class SignedFixture(unittest.TestCase):
         return open_book(self.state, edge.EDGE, self.registration)
 
 
+class OfflineEntrypoint(SignedFixture):
+    """The verifier owns genesis. Every later fixture action enters a fresh CLI process."""
+    registration = SIM_REG
+
+    def setUp(self):
+        super().setUp()
+        self.workspace = self.state.parent
+        (self.workspace / "EDGE_REGISTRATION.md").write_bytes(self.registration.encode())
+        self.book = self.simulator(create=True)
+        self.trust_key = self.trust / "verifier.pub"
+        self.original_key = self.trust_key.read_bytes()
+        self.trust_key.unlink()  # reviewer handoff is deliberately delayed
+
+    def request(self, data, code=0, args=("--offline-v1",)):
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", str(edge.REPO / "bin" / "paper_offline.py"), *args],
+            cwd=self.workspace, env={"TMPDIR": str(self.workspace)}, timeout=30,
+            input=data if isinstance(data, bytes) else receipt.canonical(data), capture_output=True)
+        self.assertEqual(result.returncode, code, result.stderr)
+        if code:
+            self.assertEqual(result.stdout, b"")
+            self.assertTrue(result.stderr.startswith(b"OFFLINE REJECTED:"))
+            if code == 3:
+                self.assertEqual(result.stderr, b"OFFLINE REJECTED: stop latched\n")
+        else:
+            self.assertEqual(result.stderr, b"")
+            self.assertEqual(result.stdout, f"OFFLINE ACCEPTED {data['kind']}\n".encode())
+
+    def test_restart_after_stop_delayed_review_and_closeout(self):
+        b = self.b
+        b.advance()
+        order = dict(kind="fill", side="buy", quantity=1, reference="1000")
+        self.request(dict(order, at=b.now()))
+        _feed(b, self.book.snapshot())
+        pending = self.observe()
+        self.assertEqual(pending["verdict"], "PENDING")
+        self.assertEqual(receipt.review_status(pending), "PROVISIONAL")
+        b.advance()
+        self.request(dict(kind="cancel", at=b.now(), side="sell", quantity=1))
+        b.advance(148)
+        self.request(dict(kind="mark", at=b.now(), reference="977"))
+        _feed(b, self.book.snapshot())
+        self.assertEqual(self.observe()["verdict"], "FALSIFIED")
+
+        # The first attempt discovers the breach. The next processes reopen
+        # the latched book. Both sides and the zero-fill action must refuse.
+        b.advance()
+        before = self.book.snapshot()
+        self.request(dict(order, at=b.now()), 3)
+        self.request(dict(order, at=b.now(), side="sell"), 3)
+        self.request(dict(kind="cancel", at=b.now(), side="buy", quantity=1), 3)
+        self.request(dict(order, at=b.now(), kind="mark"), 2)
+        self.assertEqual(self.book.snapshot(), before)
+
+        b.advance(139)
+        self.request(dict(kind="mark", at=b.now(), reference="1100"))
+        _feed(b, self.book.snapshot())
+        recovered = self.observe()
+        self.assertEqual((recovered["paper_pnl_usd"], recovered["verdict"]), (97, "FALSIFIED"))
+        b.advance()
+        self.request(dict(order, at=b.now()), 3)
+        self.assertEqual(self.book.snapshot()["fills"], before["fills"])
+        b.advance(9)
+        closed = self.close()
+        self.request({"kind": "sync"})
+        self.request(dict(kind="mark", at=b.now(), reference="1100"), 2)
+        self.assertEqual(closed["filled_orders_since_freeze"], 1)
+        self.assertEqual(receipt.review_status(closed), "PROVISIONAL")
+        self.trust_key.write_bytes(self.original_key)
+        self.pins(closed)
+        self.assertEqual(receipt.review_status(closed), "VERIFIED (receipt integrity only)")
+        self.assertEqual(closed["verdict"], "FALSIFIED")
+
+    def test_no_default_transport_override_or_reinitialization(self):
+        self.b.advance()
+        valid = dict(kind="fill", at=self.b.now(), reference="1000", side="buy", quantity=1)
+        before = self.book.snapshot()
+        for args in ((), ("--live",), ("--offline-v1", "--live"), ("--offline-v1", "--reset")):
+            self.request(valid, 2, args=args)
+        for malformed in (dict(valid, mode="live"), dict(valid, transport="other"),
+                          dict(valid, state="../alternate"), dict(valid, symbol="OTHER"),
+                          dict(valid, kind="reset"), dict(valid, kind="sync"),
+                          b'{"kind":"fill","kind":"sync"}', b'{"kind":"sync"}{}'):
+            self.request(malformed, 2)
+        self.assertEqual(self.book.snapshot(), before)
+        self.book.db.unlink()
+        self.request(valid, 2)
+        self.assertFalse(self.book.db.exists())
+
+    def test_signed_genesis_replay_cannot_reopen_the_book(self):
+        # Save only synthetic observation files. The SQLite book stays at the
+        # high-water mark while the verifier inputs are rewound together.
+        paths = (edge.RUNTIME, edge.EDGE, Path(str(edge.EDGE) + ".sig"), edge.EDGE_MANIFEST)
+        genesis = {p: p.read_bytes() for p in paths}
+        pulls = set((self.state / "edge-pulls").rglob("*.json"))
+        b = self.b
+        b.advance()
+        self.request(dict(kind="fill", at=b.now(), side="buy", quantity=1, reference="1000"))
+        b.advance()
+        self.request(dict(kind="mark", at=b.now(), reference="977"))
+        _feed(b, self.book.snapshot())
+        self.assertEqual(self.observe()["verdict"], "FALSIFIED")
+        self.request({"kind": "sync"})
+        before = self.book.snapshot()
+
+        for p, data in genesis.items():
+            p.write_bytes(data)
+        for p in set((self.state / "edge-pulls").rglob("*.json")) - pulls:
+            p.rename(self.workspace / p.name)
+        (self.history / "000000002").rename(self.workspace / "later")
+        self.assertEqual(self.book._source()[0], self.first)
+        b.advance()
+        self.request(dict(kind="fill", at=b.now(), side="buy", quantity=1, reference="1000"), 2)
+        self.assertEqual(self.book.snapshot(), before)
+
+    def test_missing_operational_signature_blocks_even_without_review(self):
+        self.b.advance()
+        before = self.book.snapshot()
+        Path(str(edge.EDGE) + ".sig").unlink()
+        self.request(dict(kind="fill", at=self.b.now(), reference="1000", side="buy", quantity=1), 2)
+        self.assertEqual(self.book.snapshot(), before)
+
+
 class Closeout(SignedFixture):
     registration = SIM_REG
 
