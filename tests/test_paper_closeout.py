@@ -1,5 +1,7 @@
 """Synthetic end-to-end tests for private retention, automatic release and offline review."""
+import hashlib
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import shutil
@@ -12,6 +14,27 @@ from unittest.mock import patch
 from test_edge_events import Broker, edge
 from test_paper_receipt import REG, keypair, receipt
 from rails import paper_archive as archive
+
+
+def _simulate_fill(broker, snapshot):
+    """Proposed paper adapter only. guard.py reports FALSIFIED without stopping execution."""
+    if not snapshot["verified"] or snapshot["verdict"] != "PENDING" or snapshot.get("cutoff_reached"):
+        return False
+    broker.complete(len(broker.orders) + 1)
+    # One fixture unit, reference 1000, adverse execution of 20 basis points.
+    broker.fills[-1]["price"] = "1002"
+    return True
+
+
+def _resume_verifier(state, ledger, broker):
+    """Resume from disk in a fresh process with the same synthetic feed and paths."""
+    edge.prereg.STATE_DIR = edge.STATE_DIR = state
+    edge.FROZEN, edge.RUNTIME = state / "edge_registration.json", state / "edge_runtime.json"
+    edge.EDGE, edge.RAW = ledger / "edge.json", ledger / "raw"
+    edge.EDGE_MANIFEST = edge.RAW / "EDGE_MANIFEST.sha256"
+    edge._get, edge._now = broker, broker.now
+    edge.committed_registration = lambda: (REG, None)
+    raise SystemExit(edge.main())
 
 
 class Closeout(unittest.TestCase):
@@ -75,6 +98,73 @@ class Closeout(unittest.TestCase):
                            tip=result["receipt_sha256"])
         (self.trust / "pins.json").write_bytes(receipt.canonical(self.pinned))
         os.environ.update(PAPER_REVIEW_TRUST_DIR=str(self.trust), PAPER_REVIEW_BUNDLE=str(self.bundle))
+
+    def test_paper_acceptance_costs_cancel_restart_and_stop(self):
+        b = self.b
+        self.assertTrue(_simulate_fill(b, self.first))
+        b.orders.append(dict(b.orders[0], id="fixture-cancel", submitted_at=b.now(),
+                             status="canceled", filled_qty="0"))
+
+        def mark(price):
+            # The verifier observes net equity. Model a $1 fee once per simulated fill
+            # in the fixture, never per order or replay. Slippage is in the fill price.
+            cash = 100000 - sum(int(f["price"]) + 1 for f in b.fills)
+            b.positions = [dict(symbol="FIXTURE", qty="1", market_value=str(price))]
+            b.equity = str(cash + price)
+
+        b.advance(148)
+        mark(977)  # A $23 gross decline becomes $26 net, crossing the $25 cap.
+        breach = self.observe()
+        self.assertEqual(breach["paper_pnl_usd"], -26)
+        self.assertEqual(breach["verdict"], "FALSIFIED")
+        self.assertFalse(_simulate_fill(b, breach))
+
+        b.advance(150)  # inclusive cutoff
+        mark(1100)
+        worker = multiprocessing.get_context("spawn").Process(
+            target=_resume_verifier, args=(self.state, self.ledger, b))
+        worker.start()
+        worker.join(30)
+        if worker.is_alive():
+            worker.terminate()
+            worker.join()
+            self.fail("restarted verifier timed out")
+        self.assertEqual(worker.exitcode, 0)
+        recovered = json.loads(edge.EDGE.read_bytes())
+        self.assertEqual(recovered["previous_receipt_sha256"], breach["receipt_sha256"])
+        self.assertEqual(recovered["paper_pnl_usd"], 97)
+        self.assertEqual(recovered["current_drawdown_usd"], 0)
+        self.assertGreater(recovered["excess_return_pct"], float(recovered["registration"]["BAR"]))
+        self.assertFalse(_simulate_fill(b, recovered))
+        self.assertEqual((len(b.orders), len(b.fills)), (2, 1))
+
+        closed = self.close()
+        self.assertTrue(closed["cutoff_reached"])
+        for observation in (breach, recovered, closed):
+            # The receipt intentionally omits order status. Check the private fixture pages too.
+            page = next(p for p in observation["pulls_this_cycle"] if p.startswith("alpaca_order_pages_"))
+            self.assertEqual(json.loads(next(self.state.rglob(page)).read_bytes()), [b.orders])
+            coverage = observation["coverage"]
+            self.assertEqual((coverage["orders"], coverage["fill_events"],
+                              coverage["filled_orders"], coverage["partial_fill_events"]), (2, 1, 1, 0))
+            self.assertEqual(coverage["history"], breach["coverage"]["history"])
+            self.assertEqual(observation["max_drawdown_usd_observed"], 26)
+            self.assertEqual(observation["verdict"], "FALSIFIED")
+
+        # Standalone review uses the setup key, checkout, fixed registration and
+        # signed ledger tip. No expected value is taken from the redacted bundle.
+        review = self.trust.parent / "review"
+        review.mkdir()
+        for path in (Path(receipt.__file__), self.bundle, Path(str(self.bundle) + ".sig")):
+            shutil.copyfile(path, review / path.name)
+        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=edge.REPO, text=True).strip()
+        result = subprocess.check_output([
+            sys.executable, "-I", "-B", "paper_receipt.py", "verify",
+            "--key", str(self.trust / "verifier.pub"), "--revision", revision,
+            "--registration", hashlib.sha256(REG.encode()).hexdigest(),
+            "--tip", closed["receipt_sha256"], "receipt.json",
+        ], cwd=review, env={}, text=True, timeout=20)
+        self.assertIn("signed receipt consistent | FALSIFIED", result)
 
     def test_automatic_private_history_and_redacted_closeout(self):
         start = archive._pair(edge.EDGE)
