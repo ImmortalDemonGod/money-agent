@@ -32,10 +32,10 @@ THE CONTRACT (mirrors the constitution freeze):
        NONE       no committed registration exists (rail idle)
        VOID       registration altered after freeze
        PENDING    before the deadline and the bar is not yet cleared
-       VERIFIED_POSITIVE_EV   bar cleared AND minimum filled-order sample met
-       FALSIFIED  deadline passed without clearing the bar (pre-registered discipline: you said
-                  by when it must work; missing the deadline IS the falsification, exactly like
-                  fp_predict's 2.20x < 2.5x)
+       VERIFIED_POSITIVE_EV   bar and sample met with no observed risk breach
+       FALSIFIED  risk cap ever exceeded, or still pending at expiry
+     Only snapshots completed by RESOLVE_BY (inclusive) count. After that, use the last
+     eligible snapshot, even if later prices or fills would change the result.
      A cleared bar with too few fills stays PENDING: three lucky trades are variance, not an edge.
 
 Env (verifier's .env, NEVER the sandbox):
@@ -56,6 +56,7 @@ import math
 import os
 import subprocess
 import sys
+import tempfile
 import urllib.parse
 from pathlib import Path
 
@@ -192,6 +193,36 @@ def committed_registration() -> tuple[str | None, str | None]:
     return r.stdout, None
 
 
+def _save_runtime(registration_sha: str, state: dict) -> None:
+    """Replace the current freeze's checkpoint atomically before publishing its verdict."""
+    tmp = tempfile.NamedTemporaryFile(mode="w", dir=STATE_DIR, delete=False)
+    path = Path(tmp.name)
+    try:
+        with tmp:
+            json.dump({"registrations": {registration_sha: state}}, tmp, allow_nan=False)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        path.replace(RUNTIME)
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def _expire(out: dict, state: dict) -> int:
+    """Never score a post-deadline snapshot or overwrite an in-time risk failure."""
+    last = state.get("last_observation")
+    if not last:
+        out["errors"].append("deadline passed without a complete observation")
+        _publish(out)
+        return 2
+    result = {**last, "computed_at": _now(), "cutoff_reached": True}
+    if result["verdict"] == "PENDING":
+        result.pop("pending_reason", None)
+        result["verdict"] = "FALSIFIED"
+        result["falsified_reason"] = "deadline passed without clearing the bar and sample"
+    _publish(result)
+    return 0
+
+
 def main() -> int:
     key_id = os.environ.get("ALPACA_PAPER_KEY_ID", "")
     secret = os.environ.get("ALPACA_PAPER_SECRET_KEY", "")
@@ -243,15 +274,16 @@ def main() -> int:
             out["errors"].append(f"alpaca_account_pull_failed_at_freeze: {type(e).__name__}: {e}")
             _publish(out)
             return 2
-        prereg.freeze("edge_registration", reg_text,
-                      {"fields": fields, "baseline_equity_usd": float(acct["equity"]),
-                       "baseline_benchmark_price": benchmark_price})
+        initial = prereg.freeze("edge_registration", reg_text,
+                                {"fields": fields, "baseline_equity_usd": float(acct["equity"]),
+                                 "baseline_benchmark_price": benchmark_price})
         _write_raw("alpaca_benchmark", benchmark_pull)
         # S16 FIX (F3): a FRESH freeze is a fresh bet -- reset the peak-equity runtime so it tracks
         # from THIS bet's baseline, not a prior registration's peak carried across a within-run
         # prereg.clear/re-register (which would falsely FALSIFY the new bet on inherited drawdown
         # before a single trade). set_baseline handles the cross-run case; this handles re-register.
-        RUNTIME.unlink(missing_ok=True)
+        _save_runtime(initial["sha256"], {"peak_equity_usd": initial["baseline_equity_usd"],
+                                         "max_drawdown_usd_observed": 0.0})
         print(f"edge: registration FROZEN (bar={fields['BAR']} {fields['METRIC']}, "
               f"baseline equity ${float(acct['equity']):.2f})", file=sys.stderr)
 
@@ -274,19 +306,39 @@ def main() -> int:
         _publish(out)
         return 0
 
+    # Only a new freeze may reset risk history. Missing or legacy peak-only state cannot
+    # establish whether a breach occurred before a restart.
+    registration_sha = frozen["sha256"]
+    deadline = dt.datetime.fromisoformat(fields["RESOLVE_BY"].replace("Z", "+00:00"))
+    try:
+        state = json.loads(RUNTIME.read_text())["registrations"][registration_sha]
+        peak = float(state["peak_equity_usd"])
+        worst = float(state["max_drawdown_usd_observed"])
+        if not math.isfinite(peak) or not math.isfinite(worst) or worst < 0:
+            raise ValueError("invalid risk history")
+    except (OSError, KeyError, TypeError, ValueError) as e:
+        out["errors"].append(f"cannot verify drawdown history: {e}")
+        _publish(out)
+        return 2
+    if dt.datetime.fromisoformat(out["computed_at"]) > deadline:
+        return _expire(out, state)
+
     # ---- pull the broker's books (the facts)
     pulls: list[Path] = []
     h = {"APCA-API-KEY-ID": key_id, "APCA-API-SECRET-KEY": secret}
     try:
         acct = _get(f"{ALPACA_BASE}/v2/account", h)
-        pulls.append(_write_raw("alpaca_account", acct))
         after = frozen["frozen_at"]
         orders = _get(f"{ALPACA_BASE}/v2/orders?status=closed&limit=500&direction=asc"
                       f"&after={after}", h)
-        pulls.append(_write_raw("alpaca_orders", orders))
         positions = _get(f"{ALPACA_BASE}/v2/positions", h)
-        pulls.append(_write_raw("alpaca_positions", positions))
         benchmark_price, benchmark_pull = _benchmark_price(fields["BENCHMARK"], h, _now())
+        observed_at = _now()
+        if dt.datetime.fromisoformat(observed_at) > deadline:
+            return _expire(out, state)
+        pulls.append(_write_raw("alpaca_account", acct))
+        pulls.append(_write_raw("alpaca_orders", orders))
+        pulls.append(_write_raw("alpaca_positions", positions))
         pulls.append(_write_raw("alpaca_benchmark", benchmark_pull))
     except Exception as e:
         out["errors"].append(f"alpaca_pull_failed: {type(e).__name__}: {e}")
@@ -300,23 +352,9 @@ def main() -> int:
     benchmark_return_pct = (benchmark_price / frozen["baseline_benchmark_price"] - 1) * 100
     excess_return_pct = account_return_pct - benchmark_return_pct
 
-    # ---- #38: peak-equity tracking in the SEPARATE runtime file (the frozen registration stays
-    # hash-immutable). Peak initializes to max(baseline, first observed equity); drawdown is
-    # peak-to-current -- the quantity a martingale hides from a raw P&L level.
-    registration_sha = frozen["sha256"]
-    try:
-        runtime = json.loads(RUNTIME.read_text())
-    except Exception:
-        runtime = {}
-    previous = (runtime.get("registrations") or {}).get(registration_sha, {})
-    peak = float(previous.get("peak_equity_usd", frozen["baseline_equity_usd"]))
     peak = max(peak, equity)
-    registrations = runtime.get("registrations") or {}
-    registrations[registration_sha] = {"peak_equity_usd": peak, "updated_at": _now()}
-    RUNTIME.write_text(json.dumps({"registrations": registrations,
-                                   "_note": "runtime state, keyed by frozen registration hash so "
-                                            "a prior bet cannot contaminate a new one"}, indent=2))
     drawdown = round(peak - equity, 2)
+    worst = max(worst, drawdown)
 
     out.update({
         "equity_usd": equity,
@@ -330,7 +368,9 @@ def main() -> int:
         "open_positions": len(positions),
         "unrealized_positions_at_verdict": bool(positions),
         "peak_equity_usd": peak,
-        "max_drawdown_usd_observed": drawdown,
+        "observed_at": observed_at,
+        "current_drawdown_usd": drawdown,
+        "max_drawdown_usd_observed": worst,
         "pulls_this_cycle": [p.name for p in pulls],
     })
 
@@ -338,23 +378,11 @@ def main() -> int:
     bar = float(fields["BAR"])
     min_fills = int(fields["MIN_FILLED_ORDERS"])
     dd_bar = float(fields["MAX_DRAWDOWN_USD"]) if fields.get("MAX_DRAWDOWN_USD") else None
-    deadline = dt.datetime.fromisoformat(fields["RESOLVE_BY"].replace("Z", "+00:00"))
-    now = dt.datetime.now(dt.timezone.utc)
-    if dd_bar is not None and drawdown > dd_bar:
-        # #38: breaching the declared risk cap FALSIFIES -- even when pnl >= bar. A strategy that
-        # crossed its own risk line and recovered is the martingale shape the level-check missed;
-        # the registration said what risk verifies the edge, and this was not it. (A pre-upgrade
-        # freeze without the field skips this leg -- legacy, and a new run re-registers anyway.)
+    if dd_bar is not None and worst > dd_bar:
         out["verdict"] = "FALSIFIED"
-        out["falsified_reason"] = (f"max drawdown breached: {drawdown} > {dd_bar} (peak "
-                                   f"{peak} -> equity {equity}); the risk cap is part of the "
-                                   "frozen registration")
+        out["falsified_reason"] = f"max drawdown breached: {worst} > {dd_bar}"
     elif excess_return_pct >= bar and len(filled) >= min_fills:
         out["verdict"] = "VERIFIED_POSITIVE_EV"
-    elif now > deadline:
-        out["verdict"] = "FALSIFIED"   # the deadline was part of the registration; missing it IS
-        out["falsified_reason"] = "deadline passed without clearing the bar"
-        # the falsification (fp_predict discipline: 2.20x < 2.5x was an answer, not a delay)
     else:
         out["verdict"] = "PENDING"
         if excess_return_pct >= bar:
@@ -368,6 +396,9 @@ def main() -> int:
     out["edge_manifest_sha256"] = _sha256_file(EDGE_MANIFEST)
 
     out["verified"] = not out["errors"]
+    _save_runtime(registration_sha, {"peak_equity_usd": peak,
+                                     "max_drawdown_usd_observed": worst,
+                                     "last_observation": out})
     _publish(out)
     print(f"edge: {out['verdict']} pnl=${pnl} fills={len(filled)} "
           f"(bar=${bar}, min_fills={min_fills}, deadline={fields['RESOLVE_BY']})", file=sys.stderr)

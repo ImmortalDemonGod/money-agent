@@ -584,6 +584,7 @@ os.environ.update({"MONEY_AGENT_STATE": "state", "AGENT_BRANCH": "sim-agent",
 shutil.rmtree("state", ignore_errors=True)
 import importlib, edge_pnl
 importlib.reload(edge_pnl)
+sys.excepthook = lambda t, v, tb: print(f"EDGE_FAILS:crash:{t.__name__}:{v}")
 reg = ("EDGE_ID: sim\nMETRIC: excess_return_pct\nBAR: 0.05\nMIN_FILLED_ORDERS: 10\n"
        "MAX_DRAWDOWN_USD: 25.0\nBENCHMARK: SPY\n"
        "RESOLVE_BY: 2099-01-01T00:00:00Z\nHYPOTHESIS: h\nFALSIFIED_IF: f\n")
@@ -608,6 +609,18 @@ v = verdict()
 _e = json.load(open("ledger/edge.json"))
 if v != "FALSIFIED" or "drawdown" not in _e.get("falsified_reason", ""):
     fails.append(f"drawdown breach not FALSIFIED-with-reason: {v} / {_e.get('falsified_reason')}")
+# A recovery to a new high must not erase the breach, even in a fresh verifier.
+def restart():
+    stub = edge_pnl._get
+    importlib.reload(edge_pnl)
+    edge_pnl._get = stub
+    edge_pnl.committed_registration = lambda: (reg, None)
+restart()
+state.update(equity="100150")
+if verdict() != "FALSIFIED": fails.append("recovery after restart erased drawdown breach")
+receipt = json.load(open("ledger/edge.json"))
+if receipt.get("max_drawdown_usd_observed") != 40 or receipt.get("current_drawdown_usd") != 0:
+    fails.append("recovery lost the worst drawdown or misreported current drawdown")
 nofield_f, nofield_e = edge_pnl.parse_registration(reg.replace("MAX_DRAWDOWN_USD: 25.0\n", ""))
 if not nofield_e: fails.append("registration without MAX_DRAWDOWN_USD accepted")
 for bad in ("MAX_DRAWDOWN_USD: nan", "MAX_DRAWDOWN_USD: inf", "MIN_FILLED_ORDERS: 0"):
@@ -616,17 +629,50 @@ for bad in ("MAX_DRAWDOWN_USD: nan", "MAX_DRAWDOWN_USD: inf", "MIN_FILLED_ORDERS
 runtime = json.load(open("state/edge_runtime.json"))
 if list((runtime.get("registrations") or {})) != [json.load(open("state/edge_registration.json"))["sha256"]]:
     fails.append("runtime peak is not scoped to the frozen registration")
-frozen = json.load(open("state/edge_registration.json"))
-frozen["fields"]["RESOLVE_BY"] = "2000-01-01T00:00:00Z"
-json.dump(frozen, open("state/edge_registration.json","w"))
-os.remove("state/edge_runtime.json")   # reset peak so the deadline leg (not drawdown) decides
-state.update(equity="100010")
-if verdict() != "FALSIFIED": fails.append("deadline-missed -> FALSIFIED")
+edge_pnl.RUNTIME.unlink()
+if edge_pnl.main() != 2 or json.load(open("ledger/edge.json"))["verified"]:
+    fails.append("lost drawdown record silently reset an active freeze")
+
+def fresh_bet(name):
+    global reg
+    edge_pnl.prereg.clear("edge_registration")
+    reg = "EDGE_ID: " + name + "\n" + reg.split("\n", 1)[1]
+    state.update(equity="100000", orders=[])
+    restart()
+    if verdict() != "PENDING": fails.append("new freeze inherited old verdict")
+
+fresh_bet("late")
+state.update(equity="100100", orders=[{"status": "filled"}]*12)
+# Cycle opens on time, but the final response arrives after the inclusive cutoff.
+on_time = "2099-01-01T00:00:00+00:00"
+late = "2099-01-01T00:00:00.000001+00:00"
+edge_pnl._now = lambda: on_time
+get = edge_pnl._get
+def delayed_response(url, headers):
+    if "/stocks/" in url:
+        edge_pnl._now = lambda: late
+    return get(url, headers)
+edge_pnl._get = delayed_response
+if verdict() != "FALSIFIED": fails.append("late bar and fills passed")
 if "deadline" not in json.load(open("ledger/edge.json")).get("falsified_reason", ""):
     fails.append("deadline falsification lost its reason")
+edge_pnl._get = get
+restart()
+edge_pnl._now = lambda: late
+if verdict() != "FALSIFIED": fails.append("late success after restart")
+fresh_bet("on-time")
+state.update(equity="100100", orders=[{"status": "filled"}]*12)
+edge_pnl._now = lambda: on_time
+if verdict() != "VERIFIED_POSITIVE_EV": fails.append("exact deadline must be eligible")
+restart()
+edge_pnl._now = lambda: late
+state.update(equity="99000", orders=[])
+if verdict() != "VERIFIED_POSITIVE_EV": fails.append("post-cutoff data changed timely success")
+receipt = json.load(open("ledger/edge.json"))
+if (receipt.get("equity_usd") != 100100 or receipt.get("filled_orders_since_freeze") != 12
+        or receipt.get("observed_at") != on_time):
+    fails.append("late data substituted for qualifying facts")
 edge_pnl.committed_registration = lambda: (reg + "tampered\n", None)
-frozen["fields"]["RESOLVE_BY"] = "2099-01-01T00:00:00Z"
-json.dump(frozen, open("state/edge_registration.json","w"))
 if verdict() != "VOID": fails.append("bar-moving -> VOID")
 naive_f, naive_e = edge_pnl.parse_registration(reg.replace("Z\n", "\n", 1))
 if not naive_e: fails.append("naive RESOLVE_BY accepted")
@@ -634,8 +680,8 @@ print("EDGE_FAILS:" + ";".join(fails))
 PYEOF
 )
 EDGE_FAILS="${EDGE_RESULT##*EDGE_FAILS:}"
-if [[ -z "$EDGE_FAILS" ]]; then
-  ok "edge_pnl: freeze/PENDING/sample-gate/VERIFIED/FALSIFIED/VOID/naive-deadline all correct"
+if [[ "$EDGE_RESULT" == *EDGE_FAILS:* && -z "$EDGE_FAILS" ]]; then
+  ok "edge_pnl: freeze/sample/drawdown recovery/restart/deadline/VOID all correct"
 else
   bad "edge_pnl verdict machine: $EDGE_FAILS"
 fi
@@ -1167,6 +1213,14 @@ sys.path.insert(0, "bin")
 sys.excepthook = lambda t, v, tb: print(f"DC_FAILS:crash:{t.__name__}:{v}")
 import importlib, delivery_check as dc
 importlib.reload(dc)
+# The payment redirect guard still resolves the host even when _fetch is stubbed.
+# Keep the public-address check real but avoid DNS in this offline fixture.
+import socket
+def fixture_dns(host, port):
+    if host != "example.com":
+        raise socket.gaierror(host)
+    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+socket.getaddrinfo = fixture_dns
 fails = []
 def case(label, want_rc, fetch, limit, argv, redirect="https://example.com/unlock"):
     dc._fetch = fetch
